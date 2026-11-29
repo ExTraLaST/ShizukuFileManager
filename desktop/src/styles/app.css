@@ -783,10 +783,18 @@ button.danger {
   border-color: var(--bg-selected-border);
 }
 
+.chat-text {
+  white-space: pre-wrap;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
 .chat-meta {
   font-size: 11px;
   color: var(--text-secondary);
   margin-top: 4px;
+  user-select: none;
 }
 
 /* 底部浮条（传输进度 / 提示） */

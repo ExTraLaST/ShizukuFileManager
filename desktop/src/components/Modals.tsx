@@ -6,7 +6,7 @@
  * 4. 互联服务与设备发现管理弹窗
  * 5. 文件/文件夹属性与扩展属性弹窗
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   X,
   Folder,
@@ -17,6 +17,7 @@ import {
   Radar,
   Trash2,
   Download,
+  Copy,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -257,6 +258,14 @@ export const ChatModal: React.FC<{
     null,
   );
   const [sending, setSending] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    selectedText: string;
+    fullText: string;
+  } | null>(null);
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const backdropDownRef = useRef(false);
 
   const load = async () => {
     const list = await window.api.msgList(device.id);
@@ -272,6 +281,34 @@ export const ChatModal: React.FC<{
     });
     return off;
   }, [device.id]);
+
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onPointerDown = (e: PointerEvent) => {
+      if (ctxMenuRef.current && e.target instanceof Node && ctxMenuRef.current.contains(e.target)) {
+        return;
+      }
+      close();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', close);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', close);
+    };
+  }, [ctxMenu]);
+
+  const copyToClipboard = (value: string, label: string) => {
+    window.api.copyText(value);
+    onNotify(label);
+    setCtxMenu(null);
+  };
 
   const send = async () => {
     if (!text.trim() && !att) return;
@@ -294,7 +331,16 @@ export const ChatModal: React.FC<{
   };
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (backdropDownRef.current && e.target === e.currentTarget) onClose();
+        backdropDownRef.current = false;
+      }}
+    >
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <span>
@@ -305,15 +351,34 @@ export const ChatModal: React.FC<{
           </button>
         </div>
         <div className="modal-body">
-          <div className="chat-messages">
+          <div className="chat-messages" onScroll={() => ctxMenu && setCtxMenu(null)}>
             {messages.length === 0 && (
               <div style={{ textAlign: 'center', color: 'var(--text-secondary)', padding: 30 }}>
                 暂无消息记录，可发送文字或任意文件附件
               </div>
             )}
             {messages.map((m) => (
-              <div key={m.id} className={`chat-bubble ${m.dir === 'out' ? 'out' : ''}`}>
-                {m.text && <div style={{ whiteSpace: 'pre-wrap' }}>{m.text}</div>}
+              <div
+                key={m.id}
+                className={`chat-bubble ${m.dir === 'out' ? 'out' : ''}`}
+                onContextMenu={(e) => {
+                  const sel = window.getSelection();
+                  const rawSel = sel ? sel.toString() : '';
+                  const selectedText =
+                    rawSel &&
+                    sel &&
+                    (e.currentTarget.contains(sel.anchorNode) || sel.containsNode(e.currentTarget, true))
+                      ? rawSel
+                      : '';
+                  if (!selectedText && !m.text) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const x = Math.max(8, Math.min(e.clientX, window.innerWidth - 190));
+                  const y = Math.max(8, Math.min(e.clientY, window.innerHeight - 110));
+                  setCtxMenu({ x, y, selectedText, fullText: m.text || '' });
+                }}
+              >
+                {m.text && <div className="chat-text">{m.text}</div>}
                 {m.attachment && (
                   <button
                     style={{
@@ -372,6 +437,34 @@ export const ChatModal: React.FC<{
           </div>
         </div>
       </div>
+      {ctxMenu && (
+        <div
+          ref={ctxMenuRef}
+          className="context-menu"
+          style={{ left: ctxMenu.x, top: ctxMenu.y, minWidth: 168 }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+        >
+          {ctxMenu.selectedText && (
+            <button
+              className="context-menu-item"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => copyToClipboard(ctxMenu.selectedText, '已复制选中内容')}
+            >
+              <Copy size={14} /> 复制选中内容
+            </button>
+          )}
+          {ctxMenu.fullText && (
+            <button
+              className="context-menu-item"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => copyToClipboard(ctxMenu.fullText, '已复制消息')}
+            >
+              <Copy size={14} /> {ctxMenu.selectedText ? '复制整条消息' : '复制消息'}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 };

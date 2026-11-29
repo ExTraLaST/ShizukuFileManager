@@ -1,5 +1,6 @@
 package com.shizuku.filemanager.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -8,6 +9,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -21,11 +23,15 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shizuku.filemanager.FileManagerViewModel
 import com.shizuku.filemanager.fs.*
 import com.shizuku.filemanager.model.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.time.Instant
@@ -657,11 +663,21 @@ fun LinkManagerDialog(vm: FileManagerViewModel, onDismiss: () -> Unit, onOpenCha
     )
 }
 
-/** 互联聊天与附件弹窗 — Material 3 */
+/** 互联聊天与附件弹窗 — Material 3（支持长按选取部分文字复制与一键复制整条消息） */
 @Composable
 fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: () -> Unit) {
     var messages by remember { mutableStateOf(vm.messageStore.list(device.id)) }
     var text by remember { mutableStateOf("") }
+    var copiedMsgId by remember { mutableStateOf<String?>(null) }
+    val clipboardManager = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    LaunchedEffect(copiedMsgId) {
+        if (copiedMsgId != null) {
+            delay(1500L)
+            copiedMsgId = null
+        }
+    }
 
     LaunchedEffect(device.id) {
         vm.markChatRead(device.id)
@@ -686,6 +702,7 @@ fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: ()
                 ) {
                     items(messages, key = { it.id }) { m ->
                         val isOut = m.dir == "out"
+                        val isCopied = copiedMsgId == m.id
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = if (isOut) Arrangement.End else Arrangement.Start
@@ -695,15 +712,17 @@ fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: ()
                                 else MaterialTheme.colorScheme.surfaceContainerHighest,
                                 shape = if (isOut) RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp)
                                 else RoundedCornerShape(18.dp, 18.dp, 18.dp, 4.dp),
-                                modifier = Modifier.widthIn(max = 240.dp)
+                                modifier = Modifier.widthIn(max = 250.dp)
                             ) {
                                 Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
                                     if (m.text.isNotBlank()) {
-                                        Text(
-                                            m.text,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = if (isOut) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-                                        )
+                                        SelectionContainer {
+                                            Text(
+                                                m.text,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (isOut) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
                                     }
                                     m.attachment?.let { att ->
                                         Text(
@@ -712,12 +731,43 @@ fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: ()
                                             color = MaterialTheme.colorScheme.primary
                                         )
                                     }
-                                    Spacer(Modifier.height(2.dp))
-                                    Text(
-                                        formatTime(m.time),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            formatTime(m.time),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        if (m.text.isNotBlank()) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clickable {
+                                                        clipboardManager.setText(AnnotatedString(m.text))
+                                                        copiedMsgId = m.id
+                                                        Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
+                                                    }
+                                                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                                    contentDescription = "复制消息",
+                                                    tint = if (isCopied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Text(
+                                                    text = if (isCopied) "已复制" else "复制",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isCopied) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
