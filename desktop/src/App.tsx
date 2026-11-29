@@ -15,7 +15,6 @@ import {
   Sun,
   Moon,
   Wifi,
-  FolderOpen,
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -490,7 +489,18 @@ export const App: React.FC = () => {
       <header className="titlebar">
         <div className="titlebar-left">
           <div className="app-brand">
-            <FolderOpen size={17} color="var(--accent)" />
+            <svg viewBox="0 0 108 108" width="18" height="18" aria-hidden="true" style={{ flexShrink: 0 }}>
+              <rect x="2" y="2" width="104" height="104" rx="22" ry="22" fill="#45619D" />
+              <path
+                fill="#FFFFFF"
+                d="M14,46 a4,4 0 0 1 4,-4 h12 l6,6 h18 a4,4 0 0 1 4,4 v24 a4,4 0 0 1 -4,4 H18 a4,4 0 0 1 -4,-4 z"
+              />
+              <path
+                fill="#FFFFFF"
+                fillOpacity="0.55"
+                d="M50,32 a4,4 0 0 1 4,-4 h12 l6,6 h18 a4,4 0 0 1 4,4 v24 a4,4 0 0 1 -4,4 H54 a4,4 0 0 1 -4,-4 z"
+              />
+            </svg>
             <span>Shizuku 文件管理器</span>
           </div>
 

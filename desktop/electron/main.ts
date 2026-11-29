@@ -1608,6 +1608,7 @@ interface CreateWindowOptions {
 function createWindow(opts?: CreateWindowOptions): BrowserWindow {
   const s = loadSettings();
   if (s.theme) nativeTheme.themeSource = s.theme;
+  const appIcon = findBundledExe('icon.ico') || findBundledExe('icon.png') || undefined;
 
   const win = new BrowserWindow({
     width: opts?.width ?? 1360,
@@ -1618,6 +1619,7 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
     minWidth: 920,
     minHeight: 600,
     frame: false,
+    ...(appIcon ? { icon: appIcon } : {}),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#191a1c' : '#f3f3f3',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

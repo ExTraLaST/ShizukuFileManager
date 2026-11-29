@@ -39,6 +39,14 @@
         "to": "ShellMenu.exe"
       },
       {
+        "from": "resources/icon.ico",
+        "to": "icon.ico"
+      },
+      {
+        "from": "resources/icon.png",
+        "to": "icon.png"
+      },
+      {
         "from": "resources/templates",
         "to": "templates",
         "filter": [
@@ -47,6 +55,7 @@
       }
     ],
     "win": {
+      "icon": "resources/icon.ico",
       "target": [
         {
           "target": "zip",
@@ -69,6 +78,9 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Shizuku文件管理器",
+      "installerIcon": "resources/icon.ico",
+      "uninstallerIcon": "resources/icon.ico",
+      "installerHeaderIcon": "resources/icon.ico",
       "artifactName": "ShizukuFileManager-v${version}-win-${arch}-setup.${ext}"
     }
   },
