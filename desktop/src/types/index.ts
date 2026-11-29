@@ -278,10 +278,26 @@ export interface DesktopApi {
   themeGet(): Promise<{ choice: ThemeChoice; dark: boolean }>;
   themeSet(choice: ThemeChoice): Promise<{ choice: ThemeChoice; dark: boolean }>;
   onThemeUpdated(cb: (dark: boolean) => void): () => void;
+  winGetId(): Promise<number>;
   winMinimize(): Promise<void>;
   winMaximize(): Promise<boolean>;
   winClose(): Promise<void>;
   winIsMaximized(): Promise<boolean>;
+  winConsumeInitTab(): Promise<PaneTab | null>;
+  winCompleteTabTransfer(req: {
+    sourceWindowId: number;
+    sourcePaneId: string;
+    tabId: string;
+  }): Promise<boolean>;
+  winDetachTab(req: {
+    tab: PaneTab;
+    tabId: string;
+    force?: boolean;
+  }): Promise<{ detached: boolean; transferred: boolean; windowId?: number }>;
+  onTabRemovedByTransfer(
+    cb: (p: { sourcePaneId: string; tabId: string }) => void,
+  ): () => void;
+  onTabReceivedFromWindow(cb: (p: { tab: PaneTab }) => void): () => void;
   onMaximizeChanged(cb: (m: boolean) => void): () => void;
   copyText(t: string): void;
 }

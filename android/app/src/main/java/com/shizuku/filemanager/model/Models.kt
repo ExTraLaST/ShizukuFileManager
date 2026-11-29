@@ -1,5 +1,6 @@
 package com.shizuku.filemanager.model
 
+import androidx.compose.runtime.Immutable
 import java.util.UUID
 
 /** 窗格排布模式：单窗格、左右双窗格、上下双窗格 */
@@ -46,6 +47,7 @@ enum class CompressLevel(val key: String, val label: String, val zipLevel: Int) 
 }
 
 /** 统一文件条目 */
+@Immutable
 data class FileItem(
     val name: String,
     val path: String,
@@ -81,6 +83,7 @@ data class ArchiveEntryItem(
 )
 
 /** 书签 */
+@Immutable
 data class Bookmark(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -90,6 +93,7 @@ data class Bookmark(
 )
 
 /** SMB 服务器配置 */
+@Immutable
 data class SmbServer(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -102,6 +106,7 @@ data class SmbServer(
 )
 
 /** 互联远程设备配置 */
+@Immutable
 data class LinkServerConfig(
     val id: String = UUID.randomUUID().toString(),
     val name: String,
@@ -112,6 +117,7 @@ data class LinkServerConfig(
 )
 
 /** 互联消息与附件 */
+@Immutable
 data class LinkAttachment(
     val fileId: String,
     val name: String,
@@ -119,6 +125,7 @@ data class LinkAttachment(
     val mime: String
 )
 
+@Immutable
 data class LinkMessage(
     val id: String = UUID.randomUUID().toString(),
     val deviceId: String,
@@ -132,13 +139,18 @@ data class LinkMessage(
 )
 
 /** 窗格根源类型 */
+@Immutable
 sealed class PaneRoot {
+    @Immutable
     data object Local : PaneRoot()
+    @Immutable
     data class Smb(val server: SmbServer, val share: String? = null) : PaneRoot()
+    @Immutable
     data class Link(val device: LinkServerConfig) : PaneRoot()
 }
 
 /** 单个标签页状态 */
+@Immutable
 data class TabState(
     val id: String = UUID.randomUUID().toString(),
     val title: String = "内部存储",
@@ -156,6 +168,7 @@ data class TabState(
 )
 
 /** 窗格（包含多个标签页） */
+@Immutable
 data class PaneState(
     val id: String,
     val tabs: List<TabState> = listOf(TabState()),
@@ -165,6 +178,7 @@ data class PaneState(
 }
 
 /** 剪贴板数据 */
+@Immutable
 data class ClipboardData(
     val isCut: Boolean,
     val sourceRoot: PaneRoot,
@@ -172,6 +186,7 @@ data class ClipboardData(
 )
 
 /** 传输进度（含实时速度） */
+@Immutable
 data class TransferProgress(
     val active: Boolean = false,
     val title: String = "",
@@ -184,6 +199,7 @@ data class TransferProgress(
 )
 
 /** 持久化应用设置 */
+@Immutable
 data class AppSettings(
     val deviceId: String = UUID.randomUUID().toString(),
     val deviceName: String = android.os.Build.MODEL ?: "Android",

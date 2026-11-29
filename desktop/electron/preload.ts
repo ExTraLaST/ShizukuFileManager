@@ -178,10 +178,34 @@ export const desktopApi = {
     ipcRenderer.on('theme:updated', listener);
     return () => ipcRenderer.off('theme:updated', listener);
   },
+  winGetId: () => ipcRenderer.invoke('win:getId'),
   winMinimize: () => ipcRenderer.invoke('win:minimize'),
   winMaximize: () => ipcRenderer.invoke('win:maximize'),
   winClose: () => ipcRenderer.invoke('win:close'),
   winIsMaximized: () => ipcRenderer.invoke('win:isMaximized'),
+  winConsumeInitTab: () => ipcRenderer.invoke('win:consumeInitTab'),
+  winCompleteTabTransfer: (req: {
+    sourceWindowId: number;
+    sourcePaneId: string;
+    tabId: string;
+  }) => ipcRenderer.invoke('win:completeTabTransfer', req),
+  winDetachTab: (req: { tab: unknown; tabId: string; force?: boolean }) =>
+    ipcRenderer.invoke('win:detachTab', req),
+  onTabRemovedByTransfer: (
+    cb: (p: { sourcePaneId: string; tabId: string }) => void,
+  ) => {
+    const listener = (
+      _e: Electron.IpcRendererEvent,
+      p: { sourcePaneId: string; tabId: string },
+    ) => cb(p);
+    ipcRenderer.on('tab:removed-by-transfer', listener);
+    return () => ipcRenderer.off('tab:removed-by-transfer', listener);
+  },
+  onTabReceivedFromWindow: (cb: (p: { tab: unknown }) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, p: { tab: unknown }) => cb(p);
+    ipcRenderer.on('tab:received-from-window', listener);
+    return () => ipcRenderer.off('tab:received-from-window', listener);
+  },
   onMaximizeChanged: (cb: (m: boolean) => void) => {
     const listener = (_e: Electron.IpcRendererEvent, m: boolean) => cb(m);
     ipcRenderer.on('win:maximize-changed', listener);

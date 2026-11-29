@@ -1,23 +1,41 @@
 package com.shizuku.filemanager.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shizuku.filemanager.FileManagerViewModel
 import com.shizuku.filemanager.fs.*
 import com.shizuku.filemanager.model.*
 import kotlinx.coroutines.launch
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+
+private val TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy/MM/dd HH:mm", Locale.CHINA)
+        .withZone(ZoneId.systemDefault())
 
 fun formatFileSize(bytes: Long): String {
     if (bytes <= 0) return "0 B"
@@ -31,14 +49,16 @@ fun formatFileSize(bytes: Long): String {
     return if (i == 0) "${v.toLong()} B" else String.format(Locale.CHINA, "%.1f %s", v, units[i])
 }
 
+/** 使用线程安全且零分配的 DateTimeFormatter，避免滑动列表时反复创建 SimpleDateFormat */
 fun formatTime(ms: Long): String {
     if (ms <= 0L) return ""
-    return SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.CHINA).format(Date(ms))
+    return runCatching { TIME_FORMATTER.format(Instant.ofEpochMilli(ms)) }.getOrDefault("")
 }
 
-/** 长按菜单弹窗 */
+/** 文件长按操作表 — Material 3 ModalBottomSheet */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FileActionDialog(
+fun FileActionBottomSheet(
     item: FileItem,
     isLocal: Boolean,
     onDismiss: () -> Unit,
@@ -52,53 +72,193 @@ fun FileActionDialog(
     onViewArchive: () -> Unit,
     onCompress: () -> Unit
 ) {
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text(item.name, maxLines = 1) },
-        text = {
-            Column {
-                if (!item.isDirectory) ListItem(headlineContent = { Text("打开方式…") }, modifier = Modifier.clickable { onOpenWith(); onDismiss() })
-                ListItem(headlineContent = { Text("复制") }, modifier = Modifier.clickable { onCopy(); onDismiss() })
-                ListItem(headlineContent = { Text("剪切") }, modifier = Modifier.clickable { onCut(); onDismiss() })
-                ListItem(headlineContent = { Text("重命名") }, modifier = Modifier.clickable { onRename(); onDismiss() })
-                ListItem(headlineContent = { Text("删除") }, modifier = Modifier.clickable { onDelete(); onDismiss() })
-                if (isLocal && item.kind == FileKind.ARCHIVE) {
-                    ListItem(headlineContent = { Text("查看 / 解压压缩包") }, modifier = Modifier.clickable { onViewArchive(); onDismiss() })
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(bottom = 16.dp)
+        ) {
+            // 顶部文件摘要头
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = fileKindIcon(item.kind),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
                 }
-                if (isLocal) {
-                    ListItem(headlineContent = { Text("压缩为 zip / 7z…") }, modifier = Modifier.clickable { onCompress(); onDismiss() })
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = item.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (item.isDirectory) "文件夹"
+                        else "${formatFileSize(item.size)} · ${formatTime(item.modified)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
-                if (isLocal && item.isDirectory) {
-                    ListItem(headlineContent = { Text("添加到书签") }, modifier = Modifier.clickable { onBookmark(); onDismiss() })
-                }
-                ListItem(headlineContent = { Text("属性") }, modifier = Modifier.clickable { onProps(); onDismiss() })
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
-    )
+
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+
+            if (!item.isDirectory) {
+                SheetActionRow(
+                    icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                    label = "打开方式…",
+                    onClick = { onOpenWith(); onDismiss() }
+                )
+            }
+            SheetActionRow(
+                icon = Icons.Rounded.ContentCopy,
+                label = "复制",
+                onClick = { onCopy(); onDismiss() }
+            )
+            SheetActionRow(
+                icon = Icons.Rounded.ContentCut,
+                label = "剪切",
+                onClick = { onCut(); onDismiss() }
+            )
+            SheetActionRow(
+                icon = Icons.Rounded.DriveFileRenameOutline,
+                label = "重命名",
+                onClick = { onRename(); onDismiss() }
+            )
+            if (isLocal && item.kind == FileKind.ARCHIVE) {
+                SheetActionRow(
+                    icon = Icons.Rounded.FolderZip,
+                    label = "查看 / 解压压缩包",
+                    onClick = { onViewArchive(); onDismiss() }
+                )
+            }
+            if (isLocal) {
+                SheetActionRow(
+                    icon = Icons.Rounded.Archive,
+                    label = "压缩为 zip / 7z…",
+                    onClick = { onCompress(); onDismiss() }
+                )
+            }
+            if (isLocal && item.isDirectory) {
+                SheetActionRow(
+                    icon = Icons.Rounded.BookmarkAdd,
+                    label = "添加到书签",
+                    onClick = { onBookmark(); onDismiss() }
+                )
+            }
+            SheetActionRow(
+                icon = Icons.Rounded.Info,
+                label = "属性详情",
+                onClick = { onProps(); onDismiss() }
+            )
+            HorizontalDivider(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+            SheetActionRow(
+                icon = Icons.Rounded.DeleteOutline,
+                label = "删除",
+                tint = MaterialTheme.colorScheme.error,
+                onClick = { onDelete(); onDismiss() }
+            )
+        }
+    }
 }
 
-/** 属性弹窗 */
+@Composable
+private fun SheetActionRow(
+    icon: ImageVector,
+    label: String,
+    tint: Color = MaterialTheme.colorScheme.onSurface,
+    onClick: () -> Unit
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 24.dp, vertical = 13.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
+        Spacer(Modifier.width(16.dp))
+        Text(label, style = MaterialTheme.typography.bodyLarge, color = tint)
+    }
+}
+
+fun fileKindIcon(kind: FileKind): ImageVector = when (kind) {
+    FileKind.FOLDER -> Icons.Rounded.Folder
+    FileKind.IMAGE -> Icons.Rounded.Image
+    FileKind.VIDEO -> Icons.Rounded.Movie
+    FileKind.AUDIO -> Icons.Rounded.MusicNote
+    FileKind.ARCHIVE -> Icons.Rounded.FolderZip
+    FileKind.APK -> Icons.Rounded.Android
+    FileKind.DOCUMENT -> Icons.Rounded.Description
+    FileKind.OTHER -> Icons.Rounded.InsertDriveFile
+}
+
+/** 属性弹窗 — Material 3 */
 @Composable
 fun PropertiesDialog(item: FileItem, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("属性") },
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.Info, contentDescription = null) },
+        title = { Text("属性详情") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("名称：${item.name}")
-                Text("路径：${item.path}")
-                Text("类型：${if (item.isDirectory) "文件夹" else item.kind.name}")
-                if (!item.isDirectory) Text("大小：${formatFileSize(item.size)} (${item.size} B)")
-                if (item.modified > 0) Text("修改时间：${formatTime(item.modified)}")
-                if (item.permissions.isNotBlank()) Text("权限：${item.permissions}")
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PropRow("名称", item.name)
+                    PropRow("路径", item.path)
+                    PropRow("类型", if (item.isDirectory) "文件夹" else item.kind.name)
+                    if (!item.isDirectory) PropRow("大小", "${formatFileSize(item.size)} (${item.size} B)")
+                    if (item.modified > 0) PropRow("修改时间", formatTime(item.modified))
+                    if (item.permissions.isNotBlank()) PropRow("权限", item.permissions)
+                }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("确定") } }
+        confirmButton = { FilledTonalButton(onClick = onDismiss) { Text("确定") } }
     )
 }
 
-/** 压缩包查看与解压弹窗 */
+@Composable
+private fun PropRow(label: String, value: String) {
+    Column {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+        Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+/** 压缩包查看与解压弹窗 — Material 3 */
 @Composable
 fun ArchiveViewerDialog(
     archiveFile: File,
@@ -111,6 +271,7 @@ fun ArchiveViewerDialog(
     var entries by remember { mutableStateOf<List<ArchiveEntryItem>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
     var progressText by remember { mutableStateOf<String?>(null) }
+    var progressPct by remember { mutableStateOf<Float?>(null) }
 
     fun load() {
         scope.launch {
@@ -125,28 +286,68 @@ fun ArchiveViewerDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("压缩包：${archiveFile.name}", maxLines = 1) },
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.FolderZip, contentDescription = null) },
+        title = {
+            Text(archiveFile.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        },
         text = {
-            Column(modifier = Modifier.heightIn(max = 380.dp)) {
+            Column(
+                modifier = Modifier.heightIn(max = 380.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
-                        label = { Text("密码（可选）") },
+                        label = { Text("解压密码（可选）") },
                         singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.weight(1f)
                     )
                     Spacer(Modifier.width(8.dp))
-                    TextButton(onClick = { load() }) { Text("读取") }
+                    FilledTonalButton(onClick = { load() }) { Text("读取") }
                 }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                progressText?.let { Text(it, color = MaterialTheme.colorScheme.primary) }
-                LazyColumn(modifier = Modifier.weight(1f)) {
-                    items(entries) { e ->
-                        ListItem(
-                            headlineContent = { Text(e.path, maxLines = 1) },
-                            supportingContent = { if (!e.isDirectory) Text(formatFileSize(e.size)) }
-                        )
+                error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                progressText?.let {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(it, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                        progressPct?.let { pct ->
+                            LinearProgressIndicator(
+                                progress = { pct },
+                                strokeCap = StrokeCap.Round,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    LazyColumn(contentPadding = PaddingValues(vertical = 4.dp)) {
+                        items(entries, key = { it.path }) { e ->
+                            ListItem(
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                                leadingContent = {
+                                    Icon(
+                                        if (e.isDirectory) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                },
+                                headlineContent = {
+                                    Text(e.path, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
+                                },
+                                supportingContent = {
+                                    if (!e.isDirectory) Text(formatFileSize(e.size), style = MaterialTheme.typography.bodySmall)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -157,7 +358,8 @@ fun ArchiveViewerDialog(
                     val outDir = File(archiveFile.parentFile, archiveFile.nameWithoutExtension)
                     runCatching {
                         ArchiveManager.extract(archiveFile, outDir, password.ifBlank { null }) { pct, cur ->
-                            progressText = "解压中 $pct% - $cur"
+                            progressText = "解压中 $pct% · $cur"
+                            progressPct = (pct / 100f).coerceIn(0f, 1f)
                         }
                     }.onSuccess {
                         onToast("已解压到 ${outDir.name}")
@@ -171,7 +373,8 @@ fun ArchiveViewerDialog(
     )
 }
 
-/** 压缩创建弹窗 */
+/** 压缩创建弹窗 — Material 3 */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CompressDialog(
     sources: List<File>,
@@ -188,15 +391,37 @@ fun CompressDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.Archive, contentDescription = null) },
         title = { Text("创建压缩包 (${sources.size} 项)") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("文件名") }, singleLine = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = format == ArchiveFormat.ZIP, onClick = { format = ArchiveFormat.ZIP }, label = { Text("ZIP (AES-256)") })
-                    FilterChip(selected = format == ArchiveFormat.SEVEN_Z, onClick = { format = ArchiveFormat.SEVEN_Z }, label = { Text("7Z") })
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("压缩包名称") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    ArchiveFormat.entries.forEachIndexed { idx, fmt ->
+                        SegmentedButton(
+                            selected = format == fmt,
+                            onClick = { format = fmt },
+                            shape = SegmentedButtonDefaults.itemShape(idx, ArchiveFormat.entries.size),
+                            label = { Text(if (fmt == ArchiveFormat.ZIP) "ZIP (AES)" else "7Z") }
+                        )
+                    }
                 }
-                OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("加密密码（可选）") }, singleLine = true)
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = { Text("加密密码（可选）") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         },
         confirmButton = {
@@ -221,7 +446,7 @@ fun CompressDialog(
     )
 }
 
-/** SMB 添加服务器弹窗 */
+/** SMB 添加服务器弹窗 — Material 3 */
 @Composable
 fun SmbAddDialog(onDismiss: () -> Unit, onSave: (SmbServer) -> Unit) {
     var name by remember { mutableStateOf("NAS / 电脑共享") }
@@ -232,14 +457,19 @@ fun SmbAddDialog(onDismiss: () -> Unit, onSave: (SmbServer) -> Unit) {
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.Dns, contentDescription = null) },
         title = { Text("添加 SMB 服务器") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") }, singleLine = true)
-                OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("主机 IP") }, singleLine = true)
-                OutlinedTextField(value = share, onValueChange = { share = it }, label = { Text("共享名（留空自动枚举）") }, singleLine = true)
-                OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("用户名（留空匿名）") }, singleLine = true)
-                OutlinedTextField(value = pass, onValueChange = { pass = it }, label = { Text("密码") }, singleLine = true)
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("名称") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("主机 IP") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = share, onValueChange = { share = it }, label = { Text("共享名（留空自动枚举）") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = user, onValueChange = { user = it }, label = { Text("用户名（留空匿名）") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
+                OutlinedTextField(value = pass, onValueChange = { pass = it }, label = { Text("密码") }, singleLine = true, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
@@ -252,7 +482,7 @@ fun SmbAddDialog(onDismiss: () -> Unit, onSave: (SmbServer) -> Unit) {
     )
 }
 
-/** 互联设置、UDP 扫描与设备添加弹窗 */
+/** 互联设置、UDP 扫描与设备添加弹窗 — Material 3 */
 @Composable
 fun LinkManagerDialog(vm: FileManagerViewModel, onDismiss: () -> Unit, onOpenChat: (LinkServerConfig) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -272,54 +502,109 @@ fun LinkManagerDialog(vm: FileManagerViewModel, onDismiss: () -> Unit, onOpenCha
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Shizuku 互联（本机服务与局域网发现）") },
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.Wifi, contentDescription = null) },
+        title = { Text("Shizuku 互联") },
         text = {
-            Column(modifier = Modifier.heightIn(max = 460.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("本机 UUID：${settings.deviceId.take(18)}… · 服务：${if (serverRunning) "运行中" else "未开启"}", style = MaterialTheme.typography.labelMedium)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = enabled, onCheckedChange = { enabled = it })
-                    Text("允许电脑/其他手机访问本机")
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口") }, modifier = Modifier.width(96.dp), singleLine = true)
-                    OutlinedTextField(value = pwd, onValueChange = { pwd = it }, label = { Text("访问密码") }, modifier = Modifier.weight(1f), singleLine = true)
-                }
-                Button(onClick = {
-                    vm.updateSettings {
-                        it.copy(
-                            linkServerEnabled = enabled,
-                            linkServerPort = port.toIntOrNull() ?: 8898,
-                            linkServerPassword = pwd.trim()
-                        )
-                    }
-                    vm.showToast("已更新本机互联服务")
-                }) { Text("保存本机服务配置") }
-
-                HorizontalDivider()
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("局域网设备", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                    TextButton(enabled = !scanning, onClick = {
-                        scanning = true
-                        scope.launch {
-                            discovered = LinkDiscovery.scan()
-                            scanning = false
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("本机互联服务", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = "${if (serverRunning) "运行中" else "未开启"} · UUID ${settings.deviceId.take(8)}…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (serverRunning) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(checked = enabled, onCheckedChange = { enabled = it })
                         }
-                    }) { Text(if (scanning) "扫描中..." else "UDP 扫描") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = port,
+                                onValueChange = { port = it },
+                                label = { Text("端口") },
+                                modifier = Modifier.width(92.dp),
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            OutlinedTextField(
+                                value = pwd,
+                                onValueChange = { pwd = it },
+                                label = { Text("访问密码") },
+                                modifier = Modifier.weight(1f),
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                vm.updateSettings {
+                                    it.copy(
+                                        linkServerEnabled = enabled,
+                                        linkServerPort = port.toIntOrNull() ?: 8898,
+                                        linkServerPassword = pwd.trim()
+                                    )
+                                }
+                                vm.showToast("已更新本机互联服务")
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("保存本机服务配置") }
+                    }
                 }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("发现局域网设备", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                    FilledTonalButton(
+                        enabled = !scanning,
+                        onClick = {
+                            scanning = true
+                            scope.launch {
+                                discovered = LinkDiscovery.scan()
+                                scanning = false
+                            }
+                        }
+                    ) { Text(if (scanning) "扫描中…" else "UDP 扫描") }
+                }
+
                 discovered.forEach { d ->
-                    ListItem(
-                        headlineContent = { Text("${d.name} (${d.host}:${d.port})") },
-                        trailingContent = {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(d.name, style = MaterialTheme.typography.bodyMedium)
+                                Text("${d.host}:${d.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
                             TextButton(onClick = { peerHost = d.host; peerPort = d.port.toString() }) { Text("填入") }
                         }
-                    )
+                    }
                 }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedTextField(value = peerHost, onValueChange = { peerHost = it }, label = { Text("IP") }, modifier = Modifier.weight(1f), singleLine = true)
-                    OutlinedTextField(value = peerPort, onValueChange = { peerPort = it }, label = { Text("端口") }, modifier = Modifier.width(76.dp), singleLine = true)
+                    OutlinedTextField(value = peerHost, onValueChange = { peerHost = it }, label = { Text("对方 IP") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(12.dp))
+                    OutlinedTextField(value = peerPort, onValueChange = { peerPort = it }, label = { Text("端口") }, modifier = Modifier.width(80.dp), singleLine = true, shape = RoundedCornerShape(12.dp))
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = peerPwd, onValueChange = { peerPwd = it }, label = { Text("对方密码") }, modifier = Modifier.weight(1f), singleLine = true)
+                    OutlinedTextField(value = peerPwd, onValueChange = { peerPwd = it }, label = { Text("对方密码") }, modifier = Modifier.weight(1f), singleLine = true, shape = RoundedCornerShape(12.dp))
                     Button(enabled = peerHost.isNotBlank() && peerPwd.isNotBlank(), onClick = {
                         scope.launch {
                             val cfg = LinkServerConfig(name = peerHost, host = peerHost.trim(), port = peerPort.toIntOrNull() ?: 8898, password = peerPwd)
@@ -333,17 +618,38 @@ fun LinkManagerDialog(vm: FileManagerViewModel, onDismiss: () -> Unit, onOpenCha
                         }
                     }) { Text("添加") }
                 }
-                devices.forEach { dev ->
-                    ListItem(
-                        headlineContent = { Text(dev.name) },
-                        supportingContent = { Text("${dev.host}:${dev.port}") },
-                        trailingContent = {
-                            Row {
-                                IconButton(onClick = { onOpenChat(dev); onDismiss() }) { Icon(Icons.Default.Chat, "聊天") }
-                                IconButton(onClick = { vm.removeLinkDevice(dev.id) }) { Icon(Icons.Default.Delete, "删除") }
+
+                if (devices.isNotEmpty()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Text("已保存设备", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    devices.forEach { dev ->
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    if (dev.type == "phone") Icons.Rounded.Smartphone else Icons.Rounded.Computer,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(dev.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${dev.host}:${dev.port}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                IconButton(onClick = { onOpenChat(dev); onDismiss() }) { Icon(Icons.Rounded.Chat, "聊天") }
+                                IconButton(onClick = { vm.removeLinkDevice(dev.id) }) {
+                                    Icon(Icons.Rounded.DeleteOutline, "删除", tint = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
-                    )
+                    }
                 }
             }
         },
@@ -351,7 +657,7 @@ fun LinkManagerDialog(vm: FileManagerViewModel, onDismiss: () -> Unit, onOpenCha
     )
 }
 
-/** 互联聊天与附件弹窗 */
+/** 互联聊天与附件弹窗 — Material 3 */
 @Composable
 fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: () -> Unit) {
     var messages by remember { mutableStateOf(vm.messageStore.list(device.id)) }
@@ -369,34 +675,73 @@ fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: ()
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("与 ${device.name} 聊天") },
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.Chat, contentDescription = null) },
+        title = { Text("与 ${device.name} 聊天", maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(modifier = Modifier.heightIn(max = 380.dp)) {
-                LazyColumn(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(messages) { m ->
-                        Surface(
-                            color = if (m.dir == "out") MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.fillMaxWidth()
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(messages, key = { it.id }) { m ->
+                        val isOut = m.dir == "out"
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = if (isOut) Arrangement.End else Arrangement.Start
                         ) {
-                            Column(Modifier.padding(8.dp)) {
-                                if (m.text.isNotBlank()) Text(m.text)
-                                m.attachment?.let { att ->
-                                    Text("📎 ${att.name} (${formatFileSize(att.size)})", style = MaterialTheme.typography.labelMedium)
+                            Surface(
+                                color = if (isOut) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                shape = if (isOut) RoundedCornerShape(18.dp, 18.dp, 4.dp, 18.dp)
+                                else RoundedCornerShape(18.dp, 18.dp, 18.dp, 4.dp),
+                                modifier = Modifier.widthIn(max = 240.dp)
+                            ) {
+                                Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                                    if (m.text.isNotBlank()) {
+                                        Text(
+                                            m.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (isOut) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    m.attachment?.let { att ->
+                                        Text(
+                                            "附件：${att.name} (${formatFileSize(att.size)})",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        formatTime(m.time),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
-                                Text(formatTime(m.time), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = text, onValueChange = { text = it }, label = { Text("输入消息") }, modifier = Modifier.weight(1f), singleLine = true)
-                    IconButton(enabled = text.isNotBlank(), onClick = {
-                        vm.sendChatMessage(device, text.trim(), null)
-                        text = ""
-                        messages = vm.messageStore.list(device.id)
-                    }) { Icon(Icons.Default.Send, "发送") }
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        placeholder = { Text("输入消息…") },
+                        shape = CircleShape,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    FilledIconButton(
+                        enabled = text.isNotBlank(),
+                        onClick = {
+                            vm.sendChatMessage(device, text.trim(), null)
+                            text = ""
+                            messages = vm.messageStore.list(device.id)
+                        }
+                    ) { Icon(Icons.AutoMirrored.Rounded.Send, "发送") }
                 }
             }
         },
@@ -404,45 +749,101 @@ fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: ()
     )
 }
 
-/** 应用设置弹窗（工作模式 Shizuku/Root、动态取色、深浅色、隐藏文件） */
+/** 应用设置弹窗 — Material 3（SegmentedButton + Switch） */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsDialog(vm: FileManagerViewModel, onDismiss: () -> Unit) {
     val s by vm.settings.collectAsState()
     AlertDialog(
         onDismissRequest = onDismiss,
+        shape = RoundedCornerShape(28.dp),
+        icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
         title = { Text("设置") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("系统目录访问模式", style = MaterialTheme.typography.titleSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    WorkMode.entries.forEach { m ->
-                        FilterChip(
-                            selected = s.workMode == m,
-                            onClick = { vm.updateSettings { it.copy(workMode = m) } },
-                            label = { Text(m.name) }
-                        )
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("系统目录访问模式", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        WorkMode.entries.forEachIndexed { idx, m ->
+                            SegmentedButton(
+                                selected = s.workMode == m,
+                                onClick = { vm.updateSettings { it.copy(workMode = m) } },
+                                shape = SegmentedButtonDefaults.itemShape(idx, WorkMode.entries.size),
+                                label = {
+                                    Text(
+                                        when (m) {
+                                            WorkMode.NORMAL -> "普通"
+                                            WorkMode.SHIZUKU -> "Shizuku"
+                                            WorkMode.ROOT -> "Root"
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
-                Text("主题模式", style = MaterialTheme.typography.titleSmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ThemeMode.entries.forEach { tm ->
-                        FilterChip(
-                            selected = s.themeMode == tm,
-                            onClick = { vm.updateSettings { it.copy(themeMode = tm) } },
-                            label = { Text(when (tm) { ThemeMode.SYSTEM -> "跟随系统"; ThemeMode.LIGHT -> "浅色"; ThemeMode.DARK -> "深色" }) }
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("外观主题", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        ThemeMode.entries.forEachIndexed { idx, tm ->
+                            SegmentedButton(
+                                selected = s.themeMode == tm,
+                                onClick = { vm.updateSettings { it.copy(themeMode = tm) } },
+                                shape = SegmentedButtonDefaults.itemShape(idx, ThemeMode.entries.size),
+                                label = {
+                                    Text(
+                                        when (tm) {
+                                            ThemeMode.SYSTEM -> "跟随系统"
+                                            ThemeMode.LIGHT -> "浅色"
+                                            ThemeMode.DARK -> "深色"
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = s.dynamicColor, onCheckedChange = { v -> vm.updateSettings { it.copy(dynamicColor = v) } })
-                    Text("Material You 动态取色")
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = s.showHiddenFiles, onCheckedChange = { v -> vm.updateSettings { it.copy(showHiddenFiles = v) } })
-                    Text("显示隐藏文件")
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.5f)
+                ) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Material You 动态取色", style = MaterialTheme.typography.bodyMedium)
+                                Text("Android 12+ 自动提取壁纸配色", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = s.dynamicColor,
+                                onCheckedChange = { v -> vm.updateSettings { it.copy(dynamicColor = v) } }
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("显示隐藏文件", style = MaterialTheme.typography.bodyMedium)
+                                Text("显示以 . 开头的目录与文件", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = s.showHiddenFiles,
+                                onCheckedChange = { v -> vm.updateSettings { it.copy(showHiddenFiles = v) } }
+                            )
+                        }
+                    }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("完成") } }
+        confirmButton = { FilledTonalButton(onClick = onDismiss) { Text("完成") } }
     )
 }

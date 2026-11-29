@@ -63,7 +63,16 @@ import {
   sortFileItems,
 } from '../utils/format';
 
+const TAB_DRAG_MIME = 'application/x-shizuku-tab';
+
+interface TabDragPayload {
+  sourceWindowId: number;
+  sourcePaneId: string;
+  tab: PaneTab;
+}
+
 interface FilePaneProps {
+  windowId: number;
   paneId: string;
   isActive: boolean;
   tabs: PaneTab[];
@@ -75,6 +84,9 @@ interface FilePaneProps {
   onSelectTab: (tabId: string) => void;
   onNewTab: () => void;
   onCloseTab: (tabId: string) => void;
+  onCloseOtherTabs: (keepTabId: string) => void;
+  onMoveTab: (payload: TabDragPayload, targetPaneId: string, insertIndex?: number) => void;
+  onDetachTab: (tab: PaneTab, force?: boolean) => void;
   onUpdateTab: (tabId: string, updater: (t: PaneTab) => PaneTab) => void;
   onNavigate: (
     tabId: string,
@@ -98,6 +110,7 @@ interface FilePaneProps {
 }
 
 export const FilePane: React.FC<FilePaneProps> = ({
+  windowId,
   paneId,
   isActive,
   tabs,
@@ -109,6 +122,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
   onSelectTab,
   onNewTab,
   onCloseTab,
+  onCloseOtherTabs,
+  onMoveTab,
+  onDetachTab,
   onUpdateTab,
   onNavigate,
   onCopyItems,
@@ -140,13 +156,25 @@ export const FilePane: React.FC<FilePaneProps> = ({
   const [error, setError] = useState('');
   const [addressDraft, setAddressDraft] = useState(tab.path);
   const [dragOver, setDragOver] = useState(false);
+  const [tabDropTarget, setTabDropTarget] = useState<{
+    index: number | null;
+    paneBody?: boolean;
+  } | null>(null);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const [pollMode, setPollMode] = useState(false);
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
     targetItem: FileItem | null;
   } | null>(null);
+  const [tabCtxMenu, setTabCtxMenu] = useState<{
+    x: number;
+    y: number;
+    targetTab: PaneTab;
+  } | null>(null);
 
+  const ctxMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const searchIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
 
@@ -154,11 +182,37 @@ export const FilePane: React.FC<FilePaneProps> = ({
     setAddressDraft(tab.kind === 'thispc' ? '此电脑' : tab.path);
   }, [tab.kind, tab.path]);
 
-  // 关闭右键菜单
+  // 捕获阶段监听全局点击/右键/Esc/失焦，确保左键点击文件、其他窗格或任意区域时右键弹窗立即关闭
   useEffect(() => {
-    const close = () => setCtxMenu(null);
-    window.addEventListener('click', close);
-    return () => window.removeEventListener('click', close);
+    const closeAllMenus = () => {
+      setCtxMenu(null);
+      setTabCtxMenu(null);
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (ctxMenuRef.current && target && ctxMenuRef.current.contains(target)) return;
+      if (tabCtxMenuRef.current && target && tabCtxMenuRef.current.contains(target)) return;
+      closeAllMenus();
+    };
+    const onContextMenuCapture = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (ctxMenuRef.current && target && ctxMenuRef.current.contains(target)) return;
+      if (tabCtxMenuRef.current && target && tabCtxMenuRef.current.contains(target)) return;
+      closeAllMenus();
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeAllMenus();
+    };
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('contextmenu', onContextMenuCapture, true);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('blur', closeAllMenus);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('contextmenu', onContextMenuCapture, true);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('blur', closeAllMenus);
+    };
   }, []);
 
   // 加载目录数据
@@ -573,9 +627,29 @@ export const FilePane: React.FC<FilePaneProps> = ({
     e.dataTransfer.effectAllowed = 'copyMove';
   };
 
+  const isTabDrag = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types || []).includes(TAB_DRAG_MIME);
+
+  const parseTabDrag = (e: React.DragEvent): TabDragPayload | null => {
+    const raw = e.dataTransfer.getData(TAB_DRAG_MIME);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as TabDragPayload;
+      if (parsed && parsed.tab && typeof parsed.sourcePaneId === 'string') return parsed;
+    } catch {}
+    return null;
+  };
+
   const handleDrop = (e: React.DragEvent, destOverride?: string) => {
     e.preventDefault();
     setDragOver(false);
+    setTabDropTarget(null);
+    const tabPayload = parseTabDrag(e);
+    if (tabPayload) {
+      e.stopPropagation();
+      onMoveTab(tabPayload, paneId);
+      return;
+    }
     if (tab.kind === 'thispc') return;
     const dest = destOverride || tab.path;
     if (!dest) return;
@@ -588,34 +662,114 @@ export const FilePane: React.FC<FilePaneProps> = ({
 
   return (
     <section
-      className={`pane ${isActive ? 'active' : ''}`}
+      className={`pane ${isActive ? 'active' : ''} ${tabDropTarget?.paneBody ? 'tab-drop-target' : ''}`}
       tabIndex={0}
       onFocus={onFocusPane}
       onMouseDown={onFocusPane}
       onKeyDown={handleKeyDown}
     >
-      {/* 多标签栏 */}
-      <div className="pane-tabs">
-        {tabs.map((t) => (
-          <div
-            key={t.id}
-            className={`pane-tab ${t.id === tab.id ? 'active' : ''}`}
-            onClick={() => onSelectTab(t.id)}
-          >
-            <span className="pane-tab-title">{t.title}</span>
-            {tabs.length > 1 && (
-              <button
-                style={{ padding: 1 }}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCloseTab(t.id);
-                }}
-              >
-                <X size={12} />
-              </button>
-            )}
-          </div>
-        ))}
+      {/* 多标签栏（支持同窗格排序、跨窗格拖放、跨独立窗口转移与拖出新建窗口） */}
+      <div
+        className={`pane-tabs ${tabDropTarget && !tabDropTarget.paneBody ? 'tab-drop-active' : ''}`}
+        onDragOver={(e) => {
+          if (!isTabDrag(e)) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          setTabDropTarget((prev) =>
+            prev && !prev.paneBody && prev.index !== null ? prev : { index: tabs.length },
+          );
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setTabDropTarget(null);
+          }
+        }}
+        onDrop={(e) => {
+          const payload = parseTabDrag(e);
+          if (!payload) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const idx = tabDropTarget?.index ?? tabs.length;
+          setTabDropTarget(null);
+          onMoveTab(payload, paneId, idx);
+        }}
+      >
+        {tabs.map((t, idx) => {
+          const showBefore =
+            tabDropTarget && !tabDropTarget.paneBody && tabDropTarget.index === idx;
+          const showAfter =
+            tabDropTarget &&
+            !tabDropTarget.paneBody &&
+            idx === tabs.length - 1 &&
+            tabDropTarget.index === tabs.length;
+          return (
+            <div
+              key={t.id}
+              draggable
+              className={`pane-tab ${t.id === tab.id ? 'active' : ''} ${draggingTabId === t.id ? 'dragging' : ''} ${showBefore ? 'drop-before' : ''} ${showAfter ? 'drop-after' : ''}`}
+              title={`${t.title}（可拖拽到其他窗格或拖出为独立窗口）`}
+              onClick={() => onSelectTab(t.id)}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCtxMenu(null);
+                setTabCtxMenu({ x: e.clientX, y: e.clientY, targetTab: t });
+              }}
+              onDragStart={(e) => {
+                e.stopPropagation();
+                const payload: TabDragPayload = {
+                  sourceWindowId: windowId,
+                  sourcePaneId: paneId,
+                  tab: t,
+                };
+                e.dataTransfer.setData(TAB_DRAG_MIME, JSON.stringify(payload));
+                e.dataTransfer.setData('text/plain', t.title);
+                e.dataTransfer.effectAllowed = 'move';
+                setDraggingTabId(t.id);
+              }}
+              onDragOver={(e) => {
+                if (!isTabDrag(e)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                const rect = e.currentTarget.getBoundingClientRect();
+                const after = e.clientX > rect.left + rect.width / 2;
+                setTabDropTarget({ index: after ? idx + 1 : idx });
+              }}
+              onDrop={(e) => {
+                const payload = parseTabDrag(e);
+                if (!payload) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const rect = e.currentTarget.getBoundingClientRect();
+                const after = e.clientX > rect.left + rect.width / 2;
+                const targetIdx = after ? idx + 1 : idx;
+                setTabDropTarget(null);
+                onMoveTab(payload, paneId, targetIdx);
+              }}
+              onDragEnd={(e) => {
+                setDraggingTabId(null);
+                setTabDropTarget(null);
+                if (e.dataTransfer.dropEffect === 'none') {
+                  onDetachTab(t, false);
+                }
+              }}
+            >
+              <span className="pane-tab-title">{t.title}</span>
+              {tabs.length > 1 && (
+                <button
+                  style={{ padding: 1 }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseTab(t.id);
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+          );
+        })}
         <button onClick={onNewTab} title="新建标签页" style={{ padding: 4 }}>
           <Plus size={14} />
         </button>
@@ -757,14 +911,28 @@ export const FilePane: React.FC<FilePaneProps> = ({
       <div
         className={`pane-content ${dragOver ? 'drag-over' : ''}`}
         onClick={() => setSelected(new Set())}
+        onScroll={() => {
+          if (ctxMenu) setCtxMenu(null);
+        }}
         onDragOver={(e) => {
           e.preventDefault();
-          setDragOver(true);
+          if (isTabDrag(e)) {
+            e.dataTransfer.dropEffect = 'move';
+            setTabDropTarget({ index: null, paneBody: true });
+          } else {
+            setDragOver(true);
+          }
         }}
-        onDragLeave={() => setDragOver(false)}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOver(false);
+            setTabDropTarget((prev) => (prev?.paneBody ? null : prev));
+          }
+        }}
         onDrop={(e) => handleDrop(e)}
         onContextMenu={(e) => {
           e.preventDefault();
+          setTabCtxMenu(null);
           setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: null });
         }}
       >
@@ -1070,6 +1238,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
       {/* 右键菜单 */}
       {ctxMenu && (
         <div
+          ref={ctxMenuRef}
           className="context-menu"
           style={{
             left: Math.min(ctxMenu.x, window.innerWidth - 230),
@@ -1306,6 +1475,55 @@ export const FilePane: React.FC<FilePaneProps> = ({
                 </button>
               </>
             )
+          )}
+        </div>
+      )}
+
+      {/* 标签页右键菜单 */}
+      {tabCtxMenu && (
+        <div
+          ref={tabCtxMenuRef}
+          className="context-menu"
+          style={{
+            left: Math.min(tabCtxMenu.x, window.innerWidth - 220),
+            top: Math.min(tabCtxMenu.y, window.innerHeight - 160),
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            className="context-menu-item"
+            onClick={() => {
+              const target = tabCtxMenu.targetTab;
+              setTabCtxMenu(null);
+              onDetachTab(target, true);
+            }}
+          >
+            <ExternalLink size={14} /> 在新窗口中打开
+          </button>
+          {tabs.length > 1 && (
+            <>
+              <div className="context-menu-sep" />
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const id = tabCtxMenu.targetTab.id;
+                  setTabCtxMenu(null);
+                  onCloseTab(id);
+                }}
+              >
+                <X size={14} /> 关闭标签页
+              </button>
+              <button
+                className="context-menu-item"
+                onClick={() => {
+                  const id = tabCtxMenu.targetTab.id;
+                  setTabCtxMenu(null);
+                  onCloseOtherTabs(id);
+                }}
+              >
+                <X size={14} /> 关闭其他标签页
+              </button>
+            </>
           )}
         </div>
       )}

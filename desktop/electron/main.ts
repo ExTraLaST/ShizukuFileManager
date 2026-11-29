@@ -72,7 +72,30 @@ import {
 // 确保配置目录严格落盘到 %APPDATA%\Shizuku文件管理器\settings.json
 app.setName('Shizuku文件管理器');
 
-let mainWindow: BrowserWindow | null = null;
+const windows = new Map<number, BrowserWindow>();
+const windowWatchKeys = new Map<number, Set<string>>();
+const pendingWindowTabs = new Map<number, unknown>();
+const recentlyTransferredTabs = new Set<string>();
+
+function getSenderWindow(e: Electron.IpcMainInvokeEvent): BrowserWindow | null {
+  return BrowserWindow.fromWebContents(e.sender);
+}
+
+function broadcastToWindows(channel: string, payload: unknown): void {
+  for (const win of windows.values()) {
+    if (!win.isDestroyed()) win.webContents.send(channel, payload);
+  }
+}
+
+function sendToWindowByWcId(wcId: number, channel: string, payload: unknown): void {
+  for (const win of windows.values()) {
+    if (!win.isDestroyed() && win.webContents.id === wcId) {
+      win.webContents.send(channel, payload);
+      return;
+    }
+  }
+}
+
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
 
 interface AppSettings {
@@ -600,8 +623,22 @@ const mediaProxy = createMediaProxy({
 });
 
 const folderWatcher = createFolderWatcher({
-  onChanged: (paneId) => mainWindow?.webContents.send('watch:changed', { paneId }),
-  onFailed: (paneId) => mainWindow?.webContents.send('watch:failed', { paneId }),
+  onChanged: (scopedKey) => {
+    const sepIdx = scopedKey.indexOf('::');
+    if (sepIdx > 0) {
+      const wcId = Number(scopedKey.slice(0, sepIdx));
+      const paneId = scopedKey.slice(sepIdx + 2);
+      sendToWindowByWcId(wcId, 'watch:changed', { paneId });
+    }
+  },
+  onFailed: (scopedKey) => {
+    const sepIdx = scopedKey.indexOf('::');
+    if (sepIdx > 0) {
+      const wcId = Number(scopedKey.slice(0, sepIdx));
+      const paneId = scopedKey.slice(sepIdx + 2);
+      sendToWindowByWcId(wcId, 'watch:failed', { paneId });
+    }
+  },
 });
 
 const QA_DEFAULT_DEFS = [
@@ -633,15 +670,16 @@ function onLinkMessage(record: MessageRecord) {
         (record.attachment ? `发来附件：${record.attachment.name}` : '发来一条消息');
       const n = new Notification({ title, body });
       n.on('click', () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
+        const firstWin = windows.values().next().value;
+        if (firstWin && !firstWin.isDestroyed()) {
+          firstWin.show();
+          firstWin.focus();
         }
       });
       n.show();
     }
   } catch {}
-  mainWindow?.webContents.send('link:message', record);
+  broadcastToWindows('link:message', record);
 }
 
 const applyLinkServerSerialized = createSerializer();
@@ -743,19 +781,101 @@ function registerIpc() {
     const s = loadSettings();
     s.theme = choice;
     saveSettings(s);
-    return { choice, dark: nativeTheme.shouldUseDarkColors };
+    const dark = nativeTheme.shouldUseDarkColors;
+    broadcastToWindows('theme:updated', dark);
+    return { choice, dark };
   });
 
-  // 窗口控制
-  ipcMain.handle('win:minimize', () => mainWindow?.minimize());
-  ipcMain.handle('win:maximize', () => {
-    if (!mainWindow) return false;
-    if (mainWindow.isMaximized()) mainWindow.unmaximize();
-    else mainWindow.maximize();
-    return mainWindow.isMaximized();
+  // 窗口控制（按调用窗口精确控制，支持多独立窗口）
+  ipcMain.handle('win:getId', (e) => getSenderWindow(e)?.id ?? -1);
+  ipcMain.handle('win:minimize', (e) => getSenderWindow(e)?.minimize());
+  ipcMain.handle('win:maximize', (e) => {
+    const win = getSenderWindow(e);
+    if (!win) return false;
+    if (win.isMaximized()) win.unmaximize();
+    else win.maximize();
+    return win.isMaximized();
   });
-  ipcMain.handle('win:close', () => mainWindow?.close());
-  ipcMain.handle('win:isMaximized', () => mainWindow?.isMaximized() ?? false);
+  ipcMain.handle('win:close', (e) => getSenderWindow(e)?.close());
+  ipcMain.handle('win:isMaximized', (e) => getSenderWindow(e)?.isMaximized() ?? false);
+
+  // 多窗口标签页初始化、跨窗口转移与拖出新建独立窗口
+  ipcMain.handle('win:consumeInitTab', (e) => {
+    const win = getSenderWindow(e);
+    if (!win) return null;
+    const tab = pendingWindowTabs.get(win.id) ?? null;
+    pendingWindowTabs.delete(win.id);
+    return tab;
+  });
+
+  ipcMain.handle(
+    'win:completeTabTransfer',
+    (_e, req: { sourceWindowId: number; sourcePaneId: string; tabId: string }) => {
+      recentlyTransferredTabs.add(req.tabId);
+      setTimeout(() => recentlyTransferredTabs.delete(req.tabId), 5000);
+      const srcWin = windows.get(req.sourceWindowId);
+      if (srcWin && !srcWin.isDestroyed()) {
+        srcWin.webContents.send('tab:removed-by-transfer', {
+          sourcePaneId: req.sourcePaneId,
+          tabId: req.tabId,
+        });
+      }
+      return true;
+    },
+  );
+
+  ipcMain.handle(
+    'win:detachTab',
+    (
+      e,
+      req: {
+        tab: unknown;
+        tabId: string;
+        force?: boolean;
+      },
+    ) => {
+      if (!req.force && recentlyTransferredTabs.has(req.tabId)) {
+        return { detached: false, transferred: false };
+      }
+      const srcWin = getSenderWindow(e);
+      const pt = screen.getCursorScreenPoint();
+
+      if (!req.force) {
+        // 若释放位置落在另一个已打开的软件窗口内，直接并入该目标窗口的当前窗格
+        for (const [winId, win] of windows.entries()) {
+          if (win.isDestroyed() || (srcWin && winId === srcWin.id)) continue;
+          const b = win.getBounds();
+          if (pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height) {
+            win.webContents.send('tab:received-from-window', { tab: req.tab });
+            win.show();
+            win.focus();
+            return { detached: false, transferred: true };
+          }
+        }
+        // 若仍留在源窗口范围内，则视为取消拖拽，不拆分
+        if (srcWin && !srcWin.isDestroyed()) {
+          const b = srcWin.getBounds();
+          if (pt.x >= b.x && pt.x <= b.x + b.width && pt.y >= b.y && pt.y <= b.y + b.height) {
+            return { detached: false, transferred: false };
+          }
+        }
+      }
+
+      const display = screen.getDisplayNearestPoint(pt);
+      const wa = display.workArea;
+      const winW = Math.min(1200, wa.width);
+      const winH = Math.min(780, wa.height);
+      const x = req.force
+        ? undefined
+        : Math.max(wa.x, Math.min(pt.x - 160, wa.x + wa.width - winW));
+      const y = req.force
+        ? undefined
+        : Math.max(wa.y, Math.min(pt.y - 24, wa.y + wa.height - winH));
+
+      const newWin = createWindow({ initialTab: req.tab, x, y, width: winW, height: winH });
+      return { detached: true, transferred: false, windowId: newWin.id };
+    },
+  );
 
   // 本机文件系统
   ipcMain.handle('fs:special', () => {
@@ -952,20 +1072,33 @@ function registerIpc() {
   ipcMain.handle('clip:readFiles', () => clipReadFiles());
   ipcMain.handle('clip:clearIfMatch', (_e, paths: string[]) => clipClearIfMatch(paths));
 
-  // 自动刷新监听
-  ipcMain.handle('watch:set', async (_e, paneId: string, dirPath: string) => {
+  // 自动刷新监听（按窗口隔离）
+  ipcMain.handle('watch:set', async (e, paneId: string, dirPath: string) => {
+    const wcId = e.sender.id;
+    const scopedKey = `${wcId}::${paneId}`;
+    let keys = windowWatchKeys.get(wcId);
+    if (!keys) {
+      keys = new Set();
+      windowWatchKeys.set(wcId, keys);
+    }
     if (!dirPath) {
-      folderWatcher.clear(paneId);
+      folderWatcher.clear(scopedKey);
+      keys.delete(scopedKey);
       return 'none';
     }
     if (await isNetworkPath(dirPath)) {
-      folderWatcher.clear(paneId);
+      folderWatcher.clear(scopedKey);
+      keys.delete(scopedKey);
       return 'poll';
     }
-    return folderWatcher.watch(paneId, dirPath);
+    keys.add(scopedKey);
+    return folderWatcher.watch(scopedKey, dirPath);
   });
-  ipcMain.handle('watch:clear', (_e, paneId: string) => {
-    folderWatcher.clear(paneId);
+  ipcMain.handle('watch:clear', (e, paneId: string) => {
+    const wcId = e.sender.id;
+    const scopedKey = `${wcId}::${paneId}`;
+    folderWatcher.clear(scopedKey);
+    windowWatchKeys.get(wcId)?.delete(scopedKey);
     return true;
   });
 
@@ -985,7 +1118,7 @@ function registerIpc() {
   ipcMain.handle(
     'archive:compress',
     async (
-      _e,
+      e,
       req: {
         id: string;
         format: 'zip' | '7z';
@@ -1011,8 +1144,9 @@ function registerIpc() {
         exePath: exe,
         args,
         cwd: req.destDir,
-        onProgress: (p) =>
-          mainWindow?.webContents.send('archive:progress', { id: req.id, ...p }),
+        onProgress: (p) => {
+          if (!e.sender.isDestroyed()) e.sender.send('archive:progress', { id: req.id, ...p });
+        },
       });
       activeArchives.set(req.id, job);
       try {
@@ -1029,7 +1163,7 @@ function registerIpc() {
   ipcMain.handle(
     'archive:extract',
     async (
-      _e,
+      e,
       req: {
         id: string;
         archivePath: string;
@@ -1050,8 +1184,9 @@ function registerIpc() {
       const job = runSevenZip({
         exePath: exe,
         args,
-        onProgress: (p) =>
-          mainWindow?.webContents.send('archive:progress', { id: req.id, ...p }),
+        onProgress: (p) => {
+          if (!e.sender.isDestroyed()) e.sender.send('archive:progress', { id: req.id, ...p });
+        },
       });
       activeArchives.set(req.id, job);
       try {
@@ -1208,7 +1343,7 @@ function registerIpc() {
   ipcMain.handle(
     'link:transfer',
     async (
-      _e,
+      e,
       req: {
         id: string;
         mode: 'copy' | 'cut';
@@ -1229,15 +1364,17 @@ function registerIpc() {
 
       const emit = (currentFile: string, extraBytes = 0) => {
         const cur = doneBytes + extraBytes;
-        mainWindow?.webContents.send('link:transfer-progress', {
-          id: req.id,
-          currentFile,
-          doneBytes: cur,
-          totalBytes,
-          speedBytesPerSec: tracker.sample(cur),
-          doneCount,
-          totalCount: req.sources.length,
-        });
+        if (!e.sender.isDestroyed()) {
+          e.sender.send('link:transfer-progress', {
+            id: req.id,
+            currentFile,
+            doneBytes: cur,
+            totalBytes,
+            speedBytesPerSec: tracker.sample(cur),
+            doneCount,
+            totalCount: req.sources.length,
+          });
+        }
       };
 
       try {
@@ -1395,7 +1532,7 @@ function registerIpc() {
   ipcMain.handle(
     'msg:send',
     async (
-      _e,
+      e,
       conn: LinkConnection,
       deviceId: string,
       text: string,
@@ -1410,8 +1547,11 @@ function registerIpc() {
 
       if (attachment) {
         const up = await client.uploadMessageFile(attachment.localPath, {
-          onProgress: (sent, total) =>
-            mainWindow?.webContents.send('msg:send-progress', { deviceId, sent, total }),
+          onProgress: (sent, total) => {
+            if (!e.sender.isDestroyed()) {
+              e.sender.send('msg:send-progress', { deviceId, sent, total });
+            }
+          },
         });
         attPayload = {
           fileId: up.fileId,
@@ -1457,13 +1597,24 @@ function registerIpc() {
 
 // ---------------- 窗口创建与生命周期 ----------------
 
-function createWindow() {
+interface CreateWindowOptions {
+  initialTab?: unknown;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+function createWindow(opts?: CreateWindowOptions): BrowserWindow {
   const s = loadSettings();
   if (s.theme) nativeTheme.themeSource = s.theme;
 
-  mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 860,
+  const win = new BrowserWindow({
+    width: opts?.width ?? 1360,
+    height: opts?.height ?? 860,
+    ...(typeof opts?.x === 'number' && typeof opts?.y === 'number'
+      ? { x: Math.round(opts.x), y: Math.round(opts.y) }
+      : {}),
     minWidth: 920,
     minHeight: 600,
     frame: false,
@@ -1476,22 +1627,40 @@ function createWindow() {
     },
   });
 
-  mainWindow.on('maximize', () => mainWindow?.webContents.send('win:maximize-changed', true));
-  mainWindow.on('unmaximize', () => mainWindow?.webContents.send('win:maximize-changed', false));
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  const winId = win.id;
+  const wcId = win.webContents.id;
+  windows.set(winId, win);
+  if (opts?.initialTab) {
+    pendingWindowTabs.set(winId, opts.initialTab);
+  }
+
+  win.on('maximize', () => {
+    if (!win.isDestroyed()) win.webContents.send('win:maximize-changed', true);
+  });
+  win.on('unmaximize', () => {
+    if (!win.isDestroyed()) win.webContents.send('win:maximize-changed', false);
+  });
+  win.on('closed', () => {
+    windows.delete(winId);
+    pendingWindowTabs.delete(winId);
+    const keys = windowWatchKeys.get(wcId);
+    if (keys) {
+      for (const k of keys) folderWatcher.clear(k);
+      windowWatchKeys.delete(wcId);
+    }
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
   if (devUrl) {
-    mainWindow.loadURL(devUrl);
+    win.loadURL(devUrl);
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
+    win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+  return win;
 }
 
 nativeTheme.on('updated', () => {
-  mainWindow?.webContents.send('theme:updated', nativeTheme.shouldUseDarkColors);
+  broadcastToWindows('theme:updated', nativeTheme.shouldUseDarkColors);
 });
 
 app.whenReady().then(async () => {

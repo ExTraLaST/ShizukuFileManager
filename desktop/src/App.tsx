@@ -3,7 +3,7 @@
  * 实现 Win11 风格多窗格 (1 / 2左右 / 2上下 / 4)、多标签页、系统剪贴板互通、
  * 内置互联服务端与客户端、传输进度浮条与深浅色主题切换。
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Minus,
   Square,
@@ -12,7 +12,6 @@ import {
   Rows,
   LayoutGrid,
   Maximize2,
-  ArrowLeftRight,
   Sun,
   Moon,
   Wifi,
@@ -70,6 +69,7 @@ function createInitialPanes(): PaneModel[] {
 }
 
 export const App: React.FC = () => {
+  const [windowId, setWindowId] = useState<number>(-1);
   const [settings, setSettings] = useState<AppSettings>({});
   const [dark, setDark] = useState(false);
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('2h');
@@ -81,6 +81,15 @@ export const App: React.FC = () => {
   const [unreadCounts, setUnreadCounts] = useState<Record<string, number>>({});
   const [clipboardState, setClipboardState] = useState<ClipboardState | null>(null);
   const [refreshToken, setRefreshToken] = useState(0);
+
+  const layoutModeRef = useRef<LayoutMode>(layoutMode);
+  const activePaneIdRef = useRef<string>(activePaneId);
+  useEffect(() => {
+    layoutModeRef.current = layoutMode;
+  }, [layoutMode]);
+  useEffect(() => {
+    activePaneIdRef.current = activePaneId;
+  }, [activePaneId]);
 
   // 弹窗与浮条状态
   const [showLinkSettings, setShowLinkSettings] = useState(false);
@@ -104,11 +113,60 @@ export const App: React.FC = () => {
   const refreshUnread = () => window.api.msgUnread().then(setUnreadCounts).catch(() => {});
   const refreshServerStatus = () => window.api.linkServerStatus().then(setServerStatus).catch(() => {});
 
-  useEffect(() => {
-    window.api.settingsGet().then((s) => {
-      setSettings(s);
-      if (s.layoutMode) setLayoutMode(s.layoutMode);
+  const removeTabFromSourcePane = (sourcePaneId: string, tabId: string) => {
+    let shouldCloseWindow = false;
+    setPanes((prev) => {
+      const curVisibleCount =
+        layoutModeRef.current === '1' ? 1 : layoutModeRef.current === '4' ? 4 : 2;
+      const srcPane = prev.find((p) => p.id === sourcePaneId);
+      if (!srcPane || !srcPane.tabs.some((t) => t.id === tabId)) return prev;
+
+      if (curVisibleCount === 1 && srcPane.tabs.length <= 1) {
+        shouldCloseWindow = true;
+        return prev;
+      }
+
+      return prev.map((p) => {
+        if (p.id !== sourcePaneId) return p;
+        const remaining = p.tabs.filter((t) => t.id !== tabId);
+        if (remaining.length === 0) {
+          const fallback = createInitialTab();
+          return { ...p, tabs: [fallback], activeTabId: fallback.id };
+        }
+        return {
+          ...p,
+          tabs: remaining,
+          activeTabId: p.activeTabId === tabId ? remaining[0].id : p.activeTabId,
+        };
+      });
     });
+    if (shouldCloseWindow) {
+      window.api.winClose();
+    }
+  };
+
+  useEffect(() => {
+    window.api.winGetId().then(setWindowId).catch(() => {});
+    Promise.all([window.api.settingsGet(), window.api.winConsumeInitTab()]).then(
+      ([s, initTab]) => {
+        setSettings(s);
+        if (initTab) {
+          const hydrated: PaneTab = {
+            ...initTab,
+            id: `tab-${Math.random().toString(36).slice(2, 9)}`,
+          };
+          setLayoutMode('1');
+          setPanes((prev) =>
+            prev.map((p, idx) =>
+              idx === 0 ? { ...p, tabs: [hydrated], activeTabId: hydrated.id } : p,
+            ),
+          );
+          setActivePaneId('pane-1');
+        } else if (s.layoutMode) {
+          setLayoutMode(s.layoutMode);
+        }
+      },
+    );
     window.api.themeGet().then((t) => setDark(t.dark));
     window.api.special().then(setSpecialPaths);
     refreshDrives();
@@ -118,10 +176,30 @@ export const App: React.FC = () => {
     const offTheme = window.api.onThemeUpdated(setDark);
     const offTransfer = window.api.onTransferProgress(setTransfer);
     const offMessage = window.api.onMessage(() => refreshUnread());
+    const offTabRemoved = window.api.onTabRemovedByTransfer(({ sourcePaneId, tabId }) => {
+      removeTabFromSourcePane(sourcePaneId, tabId);
+    });
+    const offTabReceived = window.api.onTabReceivedFromWindow(({ tab }) => {
+      const incoming: PaneTab = {
+        ...tab,
+        id: `tab-${Math.random().toString(36).slice(2, 9)}`,
+      };
+      const targetId = activePaneIdRef.current || 'pane-1';
+      setPanes((prev) =>
+        prev.map((p) =>
+          p.id === targetId
+            ? { ...p, tabs: [...p.tabs, incoming], activeTabId: incoming.id }
+            : p,
+        ),
+      );
+      setActivePaneId(targetId);
+    });
     return () => {
       offTheme();
       offTransfer();
       offMessage();
+      offTabRemoved();
+      offTabReceived();
     };
   }, []);
 
@@ -174,15 +252,94 @@ export const App: React.FC = () => {
     }));
   };
 
-  const swapFirstTwoPanes = () => {
-    setPanes((prev) => {
-      if (prev.length < 2) return prev;
-      const copy = [...prev];
-      const tmp = copy[0];
-      copy[0] = { ...copy[1], id: 'pane-1' };
-      copy[1] = { ...tmp, id: 'pane-2' };
-      return copy;
-    });
+  // 同窗格排序 / 跨窗格移动 / 跨独立窗口移入标签页
+  const handleMoveTab = (
+    payload: { sourceWindowId: number; sourcePaneId: string; tab: PaneTab },
+    targetPaneId: string,
+    insertIndex?: number,
+  ) => {
+    if (payload.sourceWindowId === windowId) {
+      setPanes((prev) => {
+        const srcPane = prev.find((p) => p.id === payload.sourcePaneId);
+        const movingTab = srcPane?.tabs.find((t) => t.id === payload.tab.id);
+        if (!srcPane || !movingTab) return prev;
+
+        if (payload.sourcePaneId === targetPaneId) {
+          const oldIdx = srcPane.tabs.findIndex((t) => t.id === movingTab.id);
+          const list = srcPane.tabs.filter((t) => t.id !== movingTab.id);
+          let targetIdx = insertIndex === undefined ? list.length : insertIndex;
+          if (insertIndex !== undefined && oldIdx < insertIndex) targetIdx -= 1;
+          targetIdx = Math.max(0, Math.min(targetIdx, list.length));
+          list.splice(targetIdx, 0, movingTab);
+          return prev.map((p) =>
+            p.id === targetPaneId ? { ...p, tabs: list, activeTabId: movingTab.id } : p,
+          );
+        }
+
+        return prev.map((p) => {
+          if (p.id === payload.sourcePaneId) {
+            const remaining = p.tabs.filter((t) => t.id !== movingTab.id);
+            if (remaining.length === 0) {
+              const fallback = createInitialTab();
+              return { ...p, tabs: [fallback], activeTabId: fallback.id };
+            }
+            return {
+              ...p,
+              tabs: remaining,
+              activeTabId: p.activeTabId === movingTab.id ? remaining[0].id : p.activeTabId,
+            };
+          }
+          if (p.id === targetPaneId) {
+            const nextTabs = [...p.tabs];
+            const idx =
+              insertIndex === undefined
+                ? nextTabs.length
+                : Math.max(0, Math.min(insertIndex, nextTabs.length));
+            nextTabs.splice(idx, 0, movingTab);
+            return { ...p, tabs: nextTabs, activeTabId: movingTab.id };
+          }
+          return p;
+        });
+      });
+      setActivePaneId(targetPaneId);
+      return;
+    }
+
+    // 跨独立窗口移入：在目标窗格插入副本并通知源窗口移除原标签页
+    const incoming: PaneTab = {
+      ...payload.tab,
+      id: `tab-${Math.random().toString(36).slice(2, 9)}`,
+    };
+    setPanes((prev) =>
+      prev.map((p) => {
+        if (p.id !== targetPaneId) return p;
+        const nextTabs = [...p.tabs];
+        const idx =
+          insertIndex === undefined
+            ? nextTabs.length
+            : Math.max(0, Math.min(insertIndex, nextTabs.length));
+        nextTabs.splice(idx, 0, incoming);
+        return { ...p, tabs: nextTabs, activeTabId: incoming.id };
+      }),
+    );
+    setActivePaneId(targetPaneId);
+    window.api
+      .winCompleteTabTransfer({
+        sourceWindowId: payload.sourceWindowId,
+        sourcePaneId: payload.sourcePaneId,
+        tabId: payload.tab.id,
+      })
+      .catch(() => {});
+  };
+
+  // 将标签页拖出窗口外部新建独立窗口（或并入其他已打开窗口）
+  const handleDetachTab = async (sourcePaneId: string, tab: PaneTab, force = false) => {
+    try {
+      const res = await window.api.winDetachTab({ tab, tabId: tab.id, force });
+      if (res.detached || res.transferred) {
+        removeTabFromSourcePane(sourcePaneId, tab.id);
+      }
+    } catch {}
   };
 
   const getDevice = (id?: string) => (settings.linkDevices || []).find((d) => d.id === id);
@@ -377,11 +534,6 @@ export const App: React.FC = () => {
           >
             <LayoutGrid size={14} />
           </button>
-          {visibleCount >= 2 && (
-            <button title="交换前两个窗格" onClick={swapFirstTwoPanes}>
-              <ArrowLeftRight size={14} />
-            </button>
-          )}
         </div>
 
         <div className="titlebar-actions">
@@ -451,6 +603,7 @@ export const App: React.FC = () => {
           {visiblePanes.map((pane) => (
             <FilePane
               key={pane.id}
+              windowId={windowId}
               paneId={pane.id}
               isActive={pane.id === activePane.id}
               tabs={pane.tabs}
@@ -477,6 +630,14 @@ export const App: React.FC = () => {
                   };
                 })
               }
+              onCloseOtherTabs={(keepTabId) =>
+                updatePane(pane.id, (p) => {
+                  const kept = p.tabs.find((t) => t.id === keepTabId);
+                  return kept ? { ...p, tabs: [kept], activeTabId: kept.id } : p;
+                })
+              }
+              onMoveTab={handleMoveTab}
+              onDetachTab={(tab, force) => handleDetachTab(pane.id, tab, force)}
               onUpdateTab={(tabId, updater) =>
                 updatePane(pane.id, (p) => ({
                   ...p,

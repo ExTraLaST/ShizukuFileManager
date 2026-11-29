@@ -1,36 +1,56 @@
 package com.shizuku.filemanager.ui
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.shizuku.filemanager.FileManagerViewModel
 import com.shizuku.filemanager.fs.ThumbnailLoader
 import com.shizuku.filemanager.model.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
 
 /**
- * 安卓版主界面
- * 支持：单窗格 / 左右双窗格 / 上下双窗格、多标签页、交换窗格、侧滑抽屉（书签/SMB/互联）、
- * 排序筛选递归搜索、列表/图标视图、异步缩略图/视频帧/封面/APK 图标、迷你音乐播放条、传输速度浮条。
+ * 安卓版主界面 — 全面 Material Design 3（Material You）与高性能列表滑动优化版
+ * - 支持单窗格 / 左右双窗格 / 上下双窗格、多标签页、面包屑路径导航、MD3 胶囊搜索栏
+ * - 支持同步缓存缩略图、滑动期防抖解码、独立状态作用域隔离（传输浮卡不触发列表重组）
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -42,8 +62,6 @@ fun MainScreen(vm: FileManagerViewModel) {
     val smbServers by vm.smbServers.collectAsState()
     val linkDevices by vm.linkDevices.collectAsState()
     val unreadCounts by vm.unreadCounts.collectAsState()
-    val clipboard by vm.clipboard.collectAsState()
-    val transfer by vm.transfer.collectAsState()
     val mediaRequest by vm.mediaRequest.collectAsState()
     val toast by vm.toast.collectAsState()
 
@@ -51,6 +69,7 @@ fun MainScreen(vm: FileManagerViewModel) {
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
+    var showOverflowMenu by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var showSmbAdd by remember { mutableStateOf(false) }
     var showLinkMgr by remember { mutableStateOf(false) }
@@ -62,6 +81,10 @@ fun MainScreen(vm: FileManagerViewModel) {
     var renameTarget by remember { mutableStateOf<Pair<Int, FileItem>?>(null) }
     var showMkdir by remember { mutableStateOf(false) }
 
+    val activePane = panes.getOrElse(activePaneIdx) { panes.first() }
+    val activeTab = activePane.activeTab
+    val selectedCount = activeTab.selectedPaths.size
+
     LaunchedEffect(toast) {
         toast?.let {
             snackbarHostState.showSnackbar(it)
@@ -72,145 +95,322 @@ fun MainScreen(vm: FileManagerViewModel) {
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
-            ModalDrawerSheet {
-                Text("Shizuku 文件管理器", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(16.dp))
-                HorizontalDivider()
-                Text("快速访问与书签", style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(12.dp, 8.dp))
-                bookmarks.forEach { b ->
-                    NavigationDrawerItem(
-                        label = { Text(b.name) },
-                        selected = false,
-                        icon = { Icon(Icons.Default.Bookmark, null) },
-                        onClick = {
-                            vm.navigate(activePaneIdx, PaneRoot.Local, b.path, b.name)
-                            scope.launch { drawerState.close() }
+            ModalDrawerSheet(
+                drawerShape = RoundedCornerShape(topEnd = 28.dp, bottomEnd = 28.dp),
+                drawerContainerColor = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(MaterialTheme.colorScheme.primaryContainer),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Rounded.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
                         }
-                    )
-                }
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
-                    Text("SMB 局域网共享", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { showSmbAdd = true }) { Icon(Icons.Default.Add, "添加 SMB") }
-                }
-                smbServers.forEach { s ->
-                    NavigationDrawerItem(
-                        label = { Text(s.name) },
-                        selected = false,
-                        icon = { Icon(Icons.Default.Dns, null) },
-                        onClick = {
-                            val startPath = if (s.share.isNotBlank()) "/${s.share}" else "/"
-                            vm.navigate(activePaneIdx, PaneRoot.Smb(s, s.share.ifBlank { null }), startPath, s.name)
-                            scope.launch { drawerState.close() }
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text("Shizuku 文件管理器", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = when (settings.workMode) {
+                                    WorkMode.NORMAL -> "普通访问模式"
+                                    WorkMode.SHIZUKU -> "Shizuku 提权模式"
+                                    WorkMode.ROOT -> "Root 提权模式"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
-                }
-                HorizontalDivider(Modifier.padding(vertical = 4.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
-                    Text("互联设备", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                    IconButton(onClick = { showLinkMgr = true }) { Icon(Icons.Default.Wifi, "管理互联") }
-                }
-                linkDevices.forEach { d ->
-                    val unread = unreadCounts[d.id] ?: 0
-                    NavigationDrawerItem(
-                        label = { Text(d.name) },
-                        selected = false,
-                        icon = { Icon(if (d.type == "phone") Icons.Default.Smartphone else Icons.Default.Computer, null) },
-                        badge = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                if (unread > 0) Badge { Text("$unread") }
-                                IconButton(onClick = { chatDevice = d }) { Icon(Icons.Default.Chat, "聊天") }
+
+                    Text(
+                        "快速访问与书签",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+                    )
+                    bookmarks.forEach { b ->
+                        val isCurrent = activeTab.root == PaneRoot.Local && activeTab.path == b.path
+                        NavigationDrawerItem(
+                            label = { Text(b.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            selected = isCurrent,
+                            icon = { Icon(Icons.Rounded.BookmarkBorder, null) },
+                            modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
+                            onClick = {
+                                vm.navigate(activePaneIdx, PaneRoot.Local, b.path, b.name)
+                                scope.launch { drawerState.close() }
                             }
-                        },
-                        onClick = {
-                            vm.navigate(activePaneIdx, PaneRoot.Link(d), "", d.name)
-                            scope.launch { drawerState.close() }
-                        }
+                        )
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
                     )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 24.dp, end = 14.dp, top = 2.dp, bottom = 4.dp)
+                    ) {
+                        Text(
+                            "SMB 局域网共享",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalIconButton(
+                            onClick = { showSmbAdd = true },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, "添加 SMB", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    if (smbServers.isEmpty()) {
+                        Text(
+                            "暂无已保存的 SMB 共享",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+                        )
+                    } else {
+                        smbServers.forEach { s ->
+                            val isCurrent = (activeTab.root as? PaneRoot.Smb)?.server?.id == s.id
+                            NavigationDrawerItem(
+                                label = { Text(s.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                selected = isCurrent,
+                                icon = { Icon(Icons.Rounded.Dns, null) },
+                                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
+                                onClick = {
+                                    val startPath = if (s.share.isNotBlank()) "/${s.share}" else "/"
+                                    vm.navigate(activePaneIdx, PaneRoot.Smb(s, s.share.ifBlank { null }), startPath, s.name)
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 24.dp, end = 14.dp, top = 2.dp, bottom = 4.dp)
+                    ) {
+                        Text(
+                            "互联设备",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        FilledTonalIconButton(
+                            onClick = { showLinkMgr = true },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Rounded.Wifi, "管理互联", modifier = Modifier.size(18.dp))
+                        }
+                    }
+                    if (linkDevices.isEmpty()) {
+                        Text(
+                            "点击右侧图标扫描或添加设备",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 6.dp)
+                        )
+                    } else {
+                        linkDevices.forEach { d ->
+                            val unread = unreadCounts[d.id] ?: 0
+                            val isCurrent = (activeTab.root as? PaneRoot.Link)?.device?.id == d.id
+                            NavigationDrawerItem(
+                                label = { Text(d.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                selected = isCurrent,
+                                icon = {
+                                    Icon(
+                                        if (d.type == "phone") Icons.Rounded.Smartphone else Icons.Rounded.Computer,
+                                        null
+                                    )
+                                },
+                                badge = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        if (unread > 0) Badge { Text("$unread") }
+                                        IconButton(onClick = { chatDevice = d }) {
+                                            Icon(Icons.Rounded.Chat, "聊天", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.padding(NavigationDrawerItemDefaults.ItemPadding),
+                                onClick = {
+                                    vm.navigate(activePaneIdx, PaneRoot.Link(d), "", d.name)
+                                    scope.launch { drawerState.close() }
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
     ) {
         Scaffold(
+            containerColor = MaterialTheme.colorScheme.surface,
             snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
-                TopAppBar(
-                    title = { Text("Shizuku 文件管理器", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    navigationIcon = {
-                        IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                            Icon(Icons.Default.Menu, "菜单")
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = {
-                            val next = when (settings.layoutMode) {
-                                LayoutMode.SINGLE -> LayoutMode.DUAL_HORIZONTAL
-                                LayoutMode.DUAL_HORIZONTAL -> LayoutMode.DUAL_VERTICAL
-                                LayoutMode.DUAL_VERTICAL -> LayoutMode.SINGLE
+                if (selectedCount > 0) {
+                    // MD3 多选上下文操作栏
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                        ),
+                        navigationIcon = {
+                            IconButton(onClick = { vm.clearSelection(activePaneIdx) }) {
+                                Icon(Icons.Rounded.Close, "取消选择")
                             }
-                            vm.updateSettings { it.copy(layoutMode = next) }
-                        }) {
-                            Icon(
-                                when (settings.layoutMode) {
-                                    LayoutMode.SINGLE -> Icons.Default.CropSquare
-                                    LayoutMode.DUAL_HORIZONTAL -> Icons.Default.ViewColumn
-                                    LayoutMode.DUAL_VERTICAL -> Icons.Default.ViewAgenda
-                                },
-                                "切换单/双窗格"
-                            )
-                        }
-                        if (settings.layoutMode != LayoutMode.SINGLE) {
-                            IconButton(onClick = { vm.swapPanes() }) {
-                                Icon(Icons.Default.SwapHoriz, "交换窗格")
+                        },
+                        title = { Text("已选 $selectedCount 项", style = MaterialTheme.typography.titleMedium) },
+                        actions = {
+                            val selectedItems = remember(activeTab.items, activeTab.selectedPaths) {
+                                activeTab.items.filter { activeTab.selectedPaths.contains(it.path) }
                             }
-                        }
-                        IconButton(onClick = {
-                            val nextView = if (settings.viewMode == ViewMode.LIST) ViewMode.GRID else ViewMode.LIST
-                            vm.updateSettings { it.copy(viewMode = nextView) }
-                        }) {
-                            Icon(if (settings.viewMode == ViewMode.LIST) Icons.Default.GridView else Icons.Default.ViewList, "切换视图")
-                        }
-                        IconButton(onClick = { showMkdir = true }) { Icon(Icons.Default.CreateNewFolder, "新建文件夹") }
-                        IconButton(onClick = { showLinkMgr = true }) { Icon(Icons.Default.Wifi, "互联") }
-                        IconButton(onClick = { showSettings = true }) { Icon(Icons.Default.Settings, "设置") }
-                    }
-                )
-            },
-            bottomBar = {
-                Column(Modifier.navigationBarsPadding()) {
-                    // 传输进度与实时速度浮条
-                    if (transfer.active) {
-                        Surface(tonalElevation = 4.dp, modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(10.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        "${transfer.title}：${transfer.currentFile}",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Text("${formatFileSize(transfer.speedBytesPerSec)}/s", style = MaterialTheme.typography.labelMedium)
-                                    TextButton(onClick = { vm.cancelTransfer() }) { Text("取消") }
-                                }
-                                LinearProgressIndicator(
-                                    progress = {
-                                        if (transfer.totalBytes > 0) (transfer.doneBytes.toFloat() / transfer.totalBytes).coerceIn(0f, 1f)
-                                        else 0.5f
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
+                            IconButton(onClick = { vm.selectAll(activePaneIdx) }) {
+                                Icon(Icons.Rounded.SelectAll, "全选")
+                            }
+                            IconButton(onClick = { vm.copyOrCut(activePaneIdx, false, selectedItems) }) {
+                                Icon(Icons.Rounded.ContentCopy, "复制")
+                            }
+                            IconButton(onClick = { vm.copyOrCut(activePaneIdx, true, selectedItems) }) {
+                                Icon(Icons.Rounded.ContentCut, "剪切")
+                            }
+                            IconButton(onClick = { vm.deleteItems(activePaneIdx, selectedItems) }) {
+                                Icon(
+                                    Icons.Rounded.DeleteOutline,
+                                    "删除",
+                                    tint = MaterialTheme.colorScheme.error
                                 )
                             }
                         }
-                    }
-                    // 剪贴板粘贴浮条
-                    clipboard?.let { clip ->
-                        Surface(color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.fillMaxWidth()) {
-                            Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text("已${if (clip.isCut) "剪切" else "复制"} ${clip.items.size} 项", modifier = Modifier.weight(1f))
-                                Button(onClick = { vm.pasteInto(activePaneIdx) }) { Text("粘贴到当前窗格") }
+                    )
+                } else {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ),
+                        title = {
+                            Text(
+                                text = activeTab.title.ifBlank { "Shizuku 文件管理器" },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                        },
+                        navigationIcon = {
+                            IconButton(onClick = { scope.launch { drawerState.open() } }) {
+                                Icon(Icons.Rounded.Menu, "菜单")
+                            }
+                        },
+                        actions = {
+                            IconButton(onClick = {
+                                val nextView = if (settings.viewMode == ViewMode.LIST) ViewMode.GRID else ViewMode.LIST
+                                vm.updateSettings { it.copy(viewMode = nextView) }
+                            }) {
+                                Icon(
+                                    if (settings.viewMode == ViewMode.LIST) Icons.Rounded.GridView else Icons.Rounded.ViewAgenda,
+                                    "切换视图"
+                                )
+                            }
+                            IconButton(onClick = {
+                                val next = when (settings.layoutMode) {
+                                    LayoutMode.SINGLE -> LayoutMode.DUAL_HORIZONTAL
+                                    LayoutMode.DUAL_HORIZONTAL -> LayoutMode.DUAL_VERTICAL
+                                    LayoutMode.DUAL_VERTICAL -> LayoutMode.SINGLE
+                                }
+                                vm.updateSettings { it.copy(layoutMode = next) }
+                            }) {
+                                Icon(
+                                    when (settings.layoutMode) {
+                                        LayoutMode.SINGLE -> Icons.Rounded.CropSquare
+                                        LayoutMode.DUAL_HORIZONTAL -> Icons.Rounded.ViewColumn
+                                        LayoutMode.DUAL_VERTICAL -> Icons.Rounded.Splitscreen
+                                    },
+                                    "切换单/双窗格"
+                                )
+                            }
+                            Box {
+                                IconButton(onClick = { showOverflowMenu = true }) {
+                                    Icon(Icons.Rounded.MoreVert, "更多")
+                                }
+                                DropdownMenu(
+                                    expanded = showOverflowMenu,
+                                    onDismissRequest = { showOverflowMenu = false },
+                                    shape = RoundedCornerShape(16.dp)
+                                ) {
+                                    if (settings.layoutMode != LayoutMode.SINGLE) {
+                                        DropdownMenuItem(
+                                            text = { Text("交换双窗格") },
+                                            leadingIcon = { Icon(Icons.Rounded.SwapHoriz, null) },
+                                            onClick = { showOverflowMenu = false; vm.swapPanes() }
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Shizuku 互联") },
+                                        leadingIcon = { Icon(Icons.Rounded.Wifi, null) },
+                                        onClick = { showOverflowMenu = false; showLinkMgr = true }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("添加 SMB 共享") },
+                                        leadingIcon = { Icon(Icons.Rounded.Dns, null) },
+                                        onClick = { showOverflowMenu = false; showSmbAdd = true }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("设置") },
+                                        leadingIcon = { Icon(Icons.Rounded.Settings, null) },
+                                        onClick = { showOverflowMenu = false; showSettings = true }
+                                    )
+                                }
                             }
                         }
+                    )
+                }
+            },
+            floatingActionButton = {
+                if (selectedCount == 0 && (activeTab.root == PaneRoot.Local || activeTab.path.isNotBlank())) {
+                    FloatingActionButton(
+                        onClick = { showMkdir = true },
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Icon(Icons.Rounded.CreateNewFolder, contentDescription = "新建文件夹")
                     }
-                    // 后台音乐迷你播放条
+                }
+            },
+            bottomBar = {
+                // 独立状态收集作用域：传输速度高频刷新与剪贴板更新不会触发主列表重组
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                ) {
+                    TransferProgressCard(vm)
+                    ClipboardActionBanner(vm, activePaneIdx)
                     MiniAudioPlayerBar()
                 }
             }
@@ -221,23 +421,68 @@ fun MainScreen(vm: FileManagerViewModel) {
                     .padding(innerPadding)
             ) {
                 when (settings.layoutMode) {
-                    LayoutMode.SINGLE -> PaneView(0, panes[0], activePaneIdx == 0, settings.viewMode, vm, onLongPress = { actionTarget = 0 to it }, modifier = Modifier.fillMaxSize())
+                    LayoutMode.SINGLE -> PaneView(
+                        paneIdx = 0,
+                        pane = panes[0],
+                        isActive = true,
+                        showActiveOutline = false,
+                        viewMode = settings.viewMode,
+                        vm = vm,
+                        onLongPress = { actionTarget = 0 to it },
+                        modifier = Modifier.fillMaxSize()
+                    )
                     LayoutMode.DUAL_HORIZONTAL -> Row(Modifier.fillMaxSize()) {
-                        PaneView(0, panes[0], activePaneIdx == 0, settings.viewMode, vm, onLongPress = { actionTarget = 0 to it }, modifier = Modifier.weight(1f).fillMaxHeight())
-                        VerticalDivider()
-                        PaneView(1, panes[1], activePaneIdx == 1, settings.viewMode, vm, onLongPress = { actionTarget = 1 to it }, modifier = Modifier.weight(1f).fillMaxHeight())
+                        PaneView(
+                            paneIdx = 0,
+                            pane = panes[0],
+                            isActive = activePaneIdx == 0,
+                            showActiveOutline = true,
+                            viewMode = settings.viewMode,
+                            vm = vm,
+                            onLongPress = { actionTarget = 0 to it },
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
+                        VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        PaneView(
+                            paneIdx = 1,
+                            pane = panes[1],
+                            isActive = activePaneIdx == 1,
+                            showActiveOutline = true,
+                            viewMode = settings.viewMode,
+                            vm = vm,
+                            onLongPress = { actionTarget = 1 to it },
+                            modifier = Modifier.weight(1f).fillMaxHeight()
+                        )
                     }
                     LayoutMode.DUAL_VERTICAL -> Column(Modifier.fillMaxSize()) {
-                        PaneView(0, panes[0], activePaneIdx == 0, settings.viewMode, vm, onLongPress = { actionTarget = 0 to it }, modifier = Modifier.weight(1f).fillMaxWidth())
-                        HorizontalDivider()
-                        PaneView(1, panes[1], activePaneIdx == 1, settings.viewMode, vm, onLongPress = { actionTarget = 1 to it }, modifier = Modifier.weight(1f).fillMaxWidth())
+                        PaneView(
+                            paneIdx = 0,
+                            pane = panes[0],
+                            isActive = activePaneIdx == 0,
+                            showActiveOutline = true,
+                            viewMode = settings.viewMode,
+                            vm = vm,
+                            onLongPress = { actionTarget = 0 to it },
+                            modifier = Modifier.weight(1f).fillMaxWidth()
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        PaneView(
+                            paneIdx = 1,
+                            pane = panes[1],
+                            isActive = activePaneIdx == 1,
+                            showActiveOutline = true,
+                            viewMode = settings.viewMode,
+                            vm = vm,
+                            onLongPress = { actionTarget = 1 to it },
+                            modifier = Modifier.weight(1f).fillMaxWidth()
+                        )
                     }
                 }
             }
         }
     }
 
-    // 各类弹窗
+    // 各类 MD3 弹窗与 BottomSheet
     mediaRequest?.let { MediaViewerOverlay(it, onClose = { vm.closeMediaViewer() }) }
     if (showSettings) SettingsDialog(vm, onDismiss = { showSettings = false })
     if (showSmbAdd) SmbAddDialog(onDismiss = { showSmbAdd = false }, onSave = { vm.saveSmbServer(it) })
@@ -245,14 +490,25 @@ fun MainScreen(vm: FileManagerViewModel) {
     chatDevice?.let { ChatDialog(vm, it, onDismiss = { chatDevice = null }) }
     propsTarget?.let { PropertiesDialog(it, onDismiss = { propsTarget = null }) }
     archiveViewFile?.let { f ->
-        ArchiveViewerDialog(f, onDismiss = { archiveViewFile = null }, onExtracted = { vm.reloadPane(activePaneIdx) }, onToast = { vm.showToast(it) })
+        ArchiveViewerDialog(
+            archiveFile = f,
+            onDismiss = { archiveViewFile = null },
+            onExtracted = { vm.reloadPane(activePaneIdx) },
+            onToast = { vm.showToast(it) }
+        )
     }
     compressReq?.let { (dir, srcs) ->
-        CompressDialog(srcs, dir, onDismiss = { compressReq = null }, onDone = { vm.reloadPane(activePaneIdx) }, onToast = { vm.showToast(it) })
+        CompressDialog(
+            sources = srcs,
+            destDir = dir,
+            onDismiss = { compressReq = null },
+            onDone = { vm.reloadPane(activePaneIdx) },
+            onToast = { vm.showToast(it) }
+        )
     }
     actionTarget?.let { (pIdx, item) ->
         val tab = panes[pIdx].activeTab
-        FileActionDialog(
+        FileActionBottomSheet(
             item = item,
             isLocal = tab.root == PaneRoot.Local,
             onDismiss = { actionTarget = null },
@@ -268,13 +524,26 @@ fun MainScreen(vm: FileManagerViewModel) {
         )
     }
     renameTarget?.let { (pIdx, item) ->
-        var nextName by remember { mutableStateOf(item.name) }
+        var nextName by remember(item.path) { mutableStateOf(item.name) }
         AlertDialog(
             onDismissRequest = { renameTarget = null },
+            shape = RoundedCornerShape(28.dp),
+            icon = { Icon(Icons.Rounded.DriveFileRenameOutline, contentDescription = null) },
             title = { Text("重命名") },
-            text = { OutlinedTextField(value = nextName, onValueChange = { nextName = it }, singleLine = true) },
+            text = {
+                OutlinedTextField(
+                    value = nextName,
+                    onValueChange = { nextName = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
             confirmButton = {
-                Button(onClick = { vm.renameItem(pIdx, item, nextName.trim()); renameTarget = null }) { Text("确定") }
+                Button(
+                    enabled = nextName.isNotBlank(),
+                    onClick = { vm.renameItem(pIdx, item, nextName.trim()); renameTarget = null }
+                ) { Text("确定") }
             },
             dismissButton = { TextButton(onClick = { renameTarget = null }) { Text("取消") } }
         )
@@ -283,13 +552,173 @@ fun MainScreen(vm: FileManagerViewModel) {
         var folderName by remember { mutableStateOf("新建文件夹") }
         AlertDialog(
             onDismissRequest = { showMkdir = false },
+            shape = RoundedCornerShape(28.dp),
+            icon = { Icon(Icons.Rounded.CreateNewFolder, contentDescription = null) },
             title = { Text("新建文件夹") },
-            text = { OutlinedTextField(value = folderName, onValueChange = { folderName = it }, singleLine = true) },
+            text = {
+                OutlinedTextField(
+                    value = folderName,
+                    onValueChange = { folderName = it },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
             confirmButton = {
-                Button(onClick = { vm.createFolder(activePaneIdx, folderName.trim()); showMkdir = false }) { Text("创建") }
+                Button(
+                    enabled = folderName.isNotBlank(),
+                    onClick = { vm.createFolder(activePaneIdx, folderName.trim()); showMkdir = false }
+                ) { Text("创建") }
             },
             dismissButton = { TextButton(onClick = { showMkdir = false }) { Text("取消") } }
         )
+    }
+}
+
+/** 独立收集传输进度状态的 MD3 悬浮进度卡片（下载/上传/复制/移动），隔离高频刷新避免列表重组 */
+@Composable
+private fun TransferProgressCard(vm: FileManagerViewModel) {
+    val transfer by vm.transfer.collectAsState()
+    if (!transfer.active) return
+
+    val progress = if (transfer.totalBytes > 0L) {
+        (transfer.doneBytes.toFloat() / transfer.totalBytes.toFloat()).coerceIn(0f, 1f)
+    } else null
+
+    ElevatedCard(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.elevatedCardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ),
+        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 4.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Downloading,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = transfer.title.ifBlank { "正在传输" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = transfer.currentFile,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                FilledTonalButton(
+                    onClick = { vm.cancelTransfer() },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) {
+                    Text("取消")
+                }
+            }
+
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    strokeCap = StrokeCap.Round,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                )
+            } else {
+                LinearProgressIndicator(
+                    strokeCap = StrokeCap.Round,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = buildString {
+                        if (transfer.totalBytes > 0) {
+                            append("${formatFileSize(transfer.doneBytes)} / ${formatFileSize(transfer.totalBytes)}")
+                        }
+                        if (transfer.totalCount > 0) {
+                            if (isNotEmpty()) append(" · ")
+                            append("${transfer.doneCount}/${transfer.totalCount} 项")
+                        }
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "${formatFileSize(transfer.speedBytesPerSec)}/s",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
+/** 独立收集剪贴板状态的 MD3 粘贴悬浮条 */
+@Composable
+private fun ClipboardActionBanner(vm: FileManagerViewModel, activePaneIdx: Int) {
+    val clipboard by vm.clipboard.collectAsState()
+    val clip = clipboard ?: return
+
+    Surface(
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        tonalElevation = 2.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                if (clip.isCut) Icons.Rounded.ContentCut else Icons.Rounded.ContentCopy,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "已${if (clip.isCut) "剪切" else "复制"} ${clip.items.size} 项",
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { vm.pasteInto(activePaneIdx) },
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+            ) {
+                Text("粘贴到此处")
+            }
+        }
     }
 }
 
@@ -299,6 +728,7 @@ private fun PaneView(
     paneIdx: Int,
     pane: PaneState,
     isActive: Boolean,
+    showActiveOutline: Boolean,
     viewMode: ViewMode,
     vm: FileManagerViewModel,
     onLongPress: (FileItem) -> Unit,
@@ -309,150 +739,356 @@ private fun PaneView(
         if (tab.filterText.isBlank()) tab.items
         else tab.items.filter { it.name.contains(tab.filterText, ignoreCase = true) }
     }
+    val inSelectionMode = tab.selectedPaths.isNotEmpty()
+    var showSortMenu by remember { mutableStateOf(false) }
 
-    Column(modifier = modifier) {
-        // 多标签页栏
-        ScrollableTabRow(selectedTabIndex = pane.activeTabIndex, edgePadding = 4.dp) {
+    Column(
+        modifier = modifier
+            .then(
+                if (showActiveOutline && isActive) {
+                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                } else Modifier
+            )
+    ) {
+        // MD3 胶囊多标签栏
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             pane.tabs.forEachIndexed { idx, t ->
-                Tab(
-                    selected = idx == pane.activeTabIndex,
-                    onClick = { vm.setActivePane(paneIdx); vm.selectTab(paneIdx, idx) },
-                    text = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(t.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (pane.tabs.size > 1) {
-                                IconButton(onClick = { vm.closeTab(paneIdx, idx) }, modifier = Modifier.size(20.dp)) {
-                                    Icon(Icons.Default.Close, "关闭标签", modifier = Modifier.size(14.dp))
-                                }
+                val selected = idx == pane.activeTabIndex
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainer,
+                    onClick = { vm.setActivePane(paneIdx); vm.selectTab(paneIdx, idx) }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 12.dp, end = if (pane.tabs.size > 1) 4.dp else 12.dp, top = 6.dp, bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = t.title,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 120.dp)
+                        )
+                        if (pane.tabs.size > 1) {
+                            Spacer(Modifier.width(4.dp))
+                            IconButton(
+                                onClick = { vm.closeTab(paneIdx, idx) },
+                                modifier = Modifier.size(20.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    "关闭标签",
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
                         }
                     }
-                )
+                }
             }
-            Tab(selected = false, onClick = { vm.addTab(paneIdx) }, icon = { Icon(Icons.Default.Add, "新建标签") })
+            FilledTonalIconButton(
+                onClick = { vm.addTab(paneIdx) },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(Icons.Rounded.Add, "新建标签", modifier = Modifier.size(18.dp))
+            }
         }
 
-        // 路径、筛选、排序与搜索工具行
+        // MD3 紧凑胶囊搜索栏
+        var queryDraft by remember(tab.id) { mutableStateOf(tab.filterText) }
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(42.dp)
+                    .padding(start = 14.dp, end = 6.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (queryDraft.isEmpty()) {
+                        Text(
+                            text = if (tab.root == PaneRoot.Local) "筛选当前目录或回车递归搜索…" else "筛选当前目录…",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    BasicTextField(
+                        value = queryDraft,
+                        onValueChange = {
+                            queryDraft = it
+                            vm.setFilter(paneIdx, it)
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                if (tab.root == PaneRoot.Local && queryDraft.isNotBlank()) {
+                                    vm.startLocalSearch(paneIdx, queryDraft)
+                                }
+                            }
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (queryDraft.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            queryDraft = ""
+                            vm.setFilter(paneIdx, "")
+                            if (tab.isSearchMode) vm.reloadPane(paneIdx)
+                        },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(Icons.Rounded.Close, "清除", modifier = Modifier.size(16.dp))
+                    }
+                }
+                if (tab.root == PaneRoot.Local && queryDraft.isNotBlank()) {
+                    FilledTonalIconButton(
+                        onClick = { vm.startLocalSearch(paneIdx, queryDraft) },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(Icons.Rounded.TravelExplore, "递归搜索", modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+        }
+
+        // 面包屑路径导航 + 排序/刷新工具行
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 6.dp, vertical = 4.dp),
+                .padding(horizontal = 8.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = { vm.setActivePane(paneIdx); vm.goUp(paneIdx) }, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Default.ArrowUpward, "上级")
-            }
-            Text(
-                text = tab.path.ifBlank { tab.title },
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
             IconButton(
-                onClick = {
-                    val fields = SortField.entries
-                    val nextField = fields[(fields.indexOf(tab.sortField) + 1) % fields.size]
-                    vm.setSort(paneIdx, nextField, tab.sortOrder)
-                },
-                modifier = Modifier.size(32.dp)
-            ) { Icon(Icons.Default.Sort, "排序") }
-            IconButton(onClick = { vm.reloadPane(paneIdx) }, modifier = Modifier.size(32.dp)) {
-                Icon(Icons.Default.Refresh, "刷新")
+                onClick = { vm.setActivePane(paneIdx); vm.goUp(paneIdx) },
+                modifier = Modifier.size(34.dp)
+            ) {
+                Icon(Icons.Rounded.ArrowUpward, "上级目录", modifier = Modifier.size(18.dp))
             }
-        }
 
-        // 筛选与递归搜索行
-        var queryDraft by remember(tab.id) { mutableStateOf(tab.filterText) }
-        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = queryDraft,
-                onValueChange = {
-                    queryDraft = it
-                    vm.setFilter(paneIdx, it)
-                },
-                placeholder = { Text("筛选或点击右侧递归搜索") },
-                singleLine = true,
-                modifier = Modifier.weight(1f)
-            )
-            if (tab.root == PaneRoot.Local) {
-                IconButton(onClick = { vm.startLocalSearch(paneIdx, queryDraft) }) {
-                    Icon(Icons.Default.Search, "本机递归搜索")
+            // 可横向滚动路径条
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 2.dp)
+            ) {
+                val displayPath = tab.path.ifBlank { tab.title }
+                val segments = remember(displayPath, tab.root) {
+                    buildBreadcrumbs(displayPath, tab.root)
+                }
+                segments.forEachIndexed { idx, (label, targetPath) ->
+                    if (idx > 0) {
+                        Icon(
+                            Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    val isLast = idx == segments.lastIndex
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (isLast) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = targetPath != null && !isLast) {
+                                targetPath?.let { vm.navigate(paneIdx, tab.root, it, label) }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
                 }
             }
-        }
 
-        // 多选操作栏
-        if (tab.selectedPaths.isNotEmpty()) {
-            val selectedItems = filtered.filter { tab.selectedPaths.contains(it.path) }
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text("已选 ${tab.selectedPaths.size}", modifier = Modifier.weight(1f))
-                TextButton(onClick = { vm.copyOrCut(paneIdx, false, selectedItems) }) { Text("复制") }
-                TextButton(onClick = { vm.copyOrCut(paneIdx, true, selectedItems) }) { Text("剪切") }
-                TextButton(onClick = { vm.deleteItems(paneIdx, selectedItems) }) { Text("删除") }
-                TextButton(onClick = { vm.clearSelection(paneIdx) }) { Text("取消") }
+            Box {
+                IconButton(onClick = { showSortMenu = true }, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.Sort, "排序", modifier = Modifier.size(18.dp))
+                }
+                DropdownMenu(
+                    expanded = showSortMenu,
+                    onDismissRequest = { showSortMenu = false },
+                    shape = RoundedCornerShape(16.dp)
+                ) {
+                    val sortLabels = listOf(
+                        SortField.NAME to "按名称",
+                        SortField.DATE to "按修改时间",
+                        SortField.SIZE to "按大小",
+                        SortField.TYPE to "按类型"
+                    )
+                    sortLabels.forEach { (field, label) ->
+                        val active = tab.sortField == field
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (active) "$label (${if (tab.sortOrder == SortOrder.ASC) "升序" else "降序"})"
+                                    else label
+                                )
+                            },
+                            leadingIcon = {
+                                if (active) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                            },
+                            onClick = {
+                                showSortMenu = false
+                                val nextOrder = if (active) {
+                                    if (tab.sortOrder == SortOrder.ASC) SortOrder.DESC else SortOrder.ASC
+                                } else SortOrder.ASC
+                                vm.setSort(paneIdx, field, nextOrder)
+                            }
+                        )
+                    }
+                }
+            }
+
+            IconButton(onClick = { vm.reloadPane(paneIdx) }, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Rounded.Refresh, "刷新", modifier = Modifier.size(18.dp))
             }
         }
 
-        // 内容列表或图标网格
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+        // 内容列表或图标网格（高性能滚动状态管理）
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             when {
                 tab.loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                tab.error != null -> Text(tab.error, color = MaterialTheme.colorScheme.error, modifier = Modifier.align(Alignment.Center).padding(16.dp))
-                viewMode == ViewMode.LIST -> LazyColumn(Modifier.fillMaxSize()) {
-                    items(filtered, key = { it.path }) { item ->
-                        val isSel = tab.selectedPaths.contains(item.path)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(if (isSel) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
-                                .combinedClickable(
-                                    onClick = {
-                                        vm.setActivePane(paneIdx)
-                                        if (tab.selectedPaths.isNotEmpty()) vm.toggleSelect(paneIdx, item.path)
-                                        else vm.openItem(paneIdx, item)
-                                    },
-                                    onLongClick = { vm.setActivePane(paneIdx); onLongPress(item) }
-                                )
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            FileThumbIcon(item, tab.root, 40)
-                            Spacer(Modifier.width(12.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(item.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                Text(
-                                    if (item.isDirectory) "文件夹" else "${formatFileSize(item.size)} · ${formatTime(item.modified)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Checkbox(checked = isSel, onCheckedChange = { vm.toggleSelect(paneIdx, item.path) })
+                tab.error != null -> Column(
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        Icons.Rounded.ErrorOutline,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        tab.error,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+                filtered.isEmpty() -> Column(
+                    modifier = Modifier.align(Alignment.Center).padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                        modifier = Modifier.size(48.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = if (tab.filterText.isNotBlank()) "没有匹配的文件" else "文件夹为空",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                viewMode == ViewMode.LIST -> {
+                    val listState = rememberLazyListState()
+                    val isScrollingProvider = remember(listState) { { listState.isScrollInProgress } }
+                    LazyColumn(
+                        state = listState,
+                        contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 88.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(
+                            items = filtered,
+                            key = { it.path },
+                            contentType = { if (it.isDirectory) 0 else 1 }
+                        ) { item ->
+                            val isSel = tab.selectedPaths.contains(item.path)
+                            FileListRow(
+                                item = item,
+                                root = tab.root,
+                                isSelected = isSel,
+                                isScrollingProvider = isScrollingProvider,
+                                onClick = {
+                                    vm.setActivePane(paneIdx)
+                                    if (inSelectionMode) vm.toggleSelect(paneIdx, item.path)
+                                    else vm.openItem(paneIdx, item)
+                                },
+                                onLongClick = {
+                                    vm.setActivePane(paneIdx)
+                                    onLongPress(item)
+                                },
+                                onToggleSelect = {
+                                    vm.setActivePane(paneIdx)
+                                    vm.toggleSelect(paneIdx, item.path)
+                                }
+                            )
                         }
                     }
                 }
-                else -> LazyVerticalGrid(columns = GridCells.Adaptive(100.dp), modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(6.dp)) {
-                    items(filtered, key = { it.path }) { item ->
-                        val isSel = tab.selectedPaths.contains(item.path)
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier
-                                .padding(4.dp)
-                                .background(if (isSel) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface, MaterialTheme.shapes.medium)
-                                .combinedClickable(
-                                    onClick = {
-                                        vm.setActivePane(paneIdx)
-                                        if (tab.selectedPaths.isNotEmpty()) vm.toggleSelect(paneIdx, item.path)
-                                        else vm.openItem(paneIdx, item)
-                                    },
-                                    onLongClick = { vm.setActivePane(paneIdx); onLongPress(item) }
-                                )
-                                .padding(8.dp)
-                        ) {
-                            FileThumbIcon(item, tab.root, 56)
-                            Spacer(Modifier.height(4.dp))
-                            Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                else -> {
+                    val gridState = rememberLazyGridState()
+                    val isScrollingProvider = remember(gridState) { { gridState.isScrollInProgress } }
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Adaptive(108.dp),
+                        contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 8.dp, bottom = 88.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(
+                            items = filtered,
+                            key = { it.path },
+                            contentType = { if (it.isDirectory) 0 else 1 }
+                        ) { item ->
+                            val isSel = tab.selectedPaths.contains(item.path)
+                            FileGridCard(
+                                item = item,
+                                root = tab.root,
+                                isSelected = isSel,
+                                isScrollingProvider = isScrollingProvider,
+                                onClick = {
+                                    vm.setActivePane(paneIdx)
+                                    if (inSelectionMode) vm.toggleSelect(paneIdx, item.path)
+                                    else vm.openItem(paneIdx, item)
+                                },
+                                onLongClick = {
+                                    vm.setActivePane(paneIdx)
+                                    onLongPress(item)
+                                }
+                            )
                         }
                     }
                 }
@@ -461,40 +1097,300 @@ private fun PaneView(
     }
 }
 
-/** 异步缩略图（图片 / 视频预览帧 / 音乐封面 / APK 图标 / 远程互联缩略图） */
+/** 高性能 MD3 列表行组件（无重型 Checkbox，点击图标位即可勾选，副标题预缓存） */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun FileThumbIcon(item: FileItem, root: PaneRoot, sizeDp: Int) {
-    val context = LocalContext.current
-    var bmp by remember(item.path) { mutableStateOf<Bitmap?>(null) }
+private fun FileListRow(
+    item: FileItem,
+    root: PaneRoot,
+    isSelected: Boolean,
+    isScrollingProvider: () -> Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onToggleSelect: () -> Unit
+) {
+    val subtitle = remember(item.isDirectory, item.size, item.modified) {
+        if (item.isDirectory) {
+            if (item.modified > 0L) "文件夹 · ${formatTime(item.modified)}" else "文件夹"
+        } else {
+            val t = formatTime(item.modified)
+            if (t.isNotEmpty()) "${formatFileSize(item.size)} · $t" else formatFileSize(item.size)
+        }
+    }
 
-    LaunchedEffect(item.path, root) {
-        if (!item.isDirectory) {
-            bmp = when (root) {
-                PaneRoot.Local -> if (item.kind in setOf(FileKind.IMAGE, FileKind.VIDEO, FileKind.AUDIO, FileKind.APK)) {
-                    ThumbnailLoader.loadLocal(context, item.path, sizeDp * 3)
-                } else null
-                is PaneRoot.Link -> if (item.kind in setOf(FileKind.IMAGE, FileKind.VIDEO)) {
-                    ThumbnailLoader.loadRemote(root.device, item.path, 256)
-                } else null
-                is PaneRoot.Smb -> null
+    val containerColor = if (isSelected) {
+        MaterialTheme.colorScheme.secondaryContainer
+    } else {
+        Color.Transparent
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(containerColor)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(onClick = onToggleSelect),
+            contentAlignment = Alignment.Center
+        ) {
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Check,
+                        contentDescription = "已选中",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            } else {
+                FileThumbBadge(
+                    item = item,
+                    root = root,
+                    sizeDp = 44,
+                    isScrollingProvider = isScrollingProvider
+                )
+            }
+        }
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = item.name,
+                style = MaterialTheme.typography.bodyLarge,
+                color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** 高性能 MD3 网格卡片组件 */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FileGridCard(
+    item: FileItem,
+    root: PaneRoot,
+    isSelected: Boolean,
+    isScrollingProvider: () -> Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    val sizeLabel = remember(item.isDirectory, item.size) {
+        if (item.isDirectory) "文件夹" else formatFileSize(item.size)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer
+        else MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = if (isSelected) 2.dp else 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(10.dp)
+        ) {
+            Box(contentAlignment = Alignment.TopEnd) {
+                FileThumbBadge(
+                    item = item,
+                    root = root,
+                    sizeDp = 60,
+                    isScrollingProvider = isScrollingProvider
+                )
+                if (isSelected) {
+                    Box(
+                        modifier = Modifier
+                            .padding(2.dp)
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = item.name,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = sizeLabel,
+                maxLines = 1,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+/**
+ * 同步缓存优先 + 滑动静默节流的 MD3 文件图标/缩略图徽章
+ * - 命中内存缓存时在第 0 帧直接绘制 ImageBitmap，零闪烁、零协程开销
+ * - 未命中时若列表正在快速滑动，等待滚动停稳后再进入限流解码队列，彻底消除滑动卡顿
+ */
+@Composable
+private fun FileThumbBadge(
+    item: FileItem,
+    root: PaneRoot,
+    sizeDp: Int,
+    isScrollingProvider: () -> Boolean
+) {
+    val context = LocalContext.current
+    val reqPx = if (sizeDp <= 48) 128 else 192
+    val needsThumb = !item.isDirectory && when (root) {
+        PaneRoot.Local -> item.kind == FileKind.IMAGE ||
+            item.kind == FileKind.VIDEO ||
+            item.kind == FileKind.AUDIO ||
+            item.kind == FileKind.APK
+        is PaneRoot.Link -> item.kind == FileKind.IMAGE || item.kind == FileKind.VIDEO
+        is PaneRoot.Smb -> false
+    }
+
+    val cached = remember(item.path, root, reqPx) {
+        if (!needsThumb) null
+        else when (root) {
+            PaneRoot.Local -> ThumbnailLoader.peekLocal(item.path, reqPx)
+            is PaneRoot.Link -> ThumbnailLoader.peekRemote(root.device, item.path, 256)
+            is PaneRoot.Smb -> null
+        }
+    }
+
+    var loaded by remember(item.path, root, reqPx) { mutableStateOf<ImageBitmap?>(cached) }
+
+    if (needsThumb && loaded == null) {
+        val knownMissing = remember(item.path, root, reqPx) {
+            when (root) {
+                PaneRoot.Local -> ThumbnailLoader.isKnownMissingLocal(item.path, reqPx)
+                is PaneRoot.Link -> ThumbnailLoader.isKnownMissingRemote(root.device, item.path, 256)
+                is PaneRoot.Smb -> true
+            }
+        }
+        if (!knownMissing) {
+            LaunchedEffect(item.path, root, reqPx) {
+                if (isScrollingProvider()) {
+                    snapshotFlow { isScrollingProvider() }.first { !it }
+                }
+                val img = when (root) {
+                    PaneRoot.Local -> ThumbnailLoader.loadLocalImage(context, item.path, reqPx)
+                    is PaneRoot.Link -> ThumbnailLoader.loadRemoteImage(root.device, item.path, 256)
+                    is PaneRoot.Smb -> null
+                }
+                if (img != null) loaded = img
             }
         }
     }
 
-    val loaded = bmp
-    if (loaded != null) {
-        Image(bitmap = loaded.asImageBitmap(), contentDescription = null, modifier = Modifier.size(sizeDp.dp))
+    val shape = RoundedCornerShape(12.dp)
+    val img = loaded
+    if (img != null) {
+        Image(
+            bitmap = img,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(shape)
+        )
     } else {
-        val icon = when (item.kind) {
-            FileKind.FOLDER -> Icons.Default.Folder
-            FileKind.IMAGE -> Icons.Default.Image
-            FileKind.VIDEO -> Icons.Default.Movie
-            FileKind.AUDIO -> Icons.Default.MusicNote
-            FileKind.ARCHIVE -> Icons.Default.FolderZip
-            FileKind.APK -> Icons.Default.Android
-            FileKind.DOCUMENT -> Icons.Default.Description
-            FileKind.OTHER -> Icons.Default.InsertDriveFile
+        val (bgColor, iconColor) = fileKindTonalColors(item.kind)
+        Box(
+            modifier = Modifier
+                .size(sizeDp.dp)
+                .clip(shape)
+                .background(bgColor),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = fileKindIcon(item.kind),
+                contentDescription = null,
+                tint = iconColor,
+                modifier = Modifier.size((sizeDp * 0.54f).dp)
+            )
         }
-        Icon(icon, contentDescription = null, modifier = Modifier.size(sizeDp.dp), tint = MaterialTheme.colorScheme.primary)
     }
+}
+
+@Composable
+private fun fileKindTonalColors(kind: FileKind): Pair<Color, Color> {
+    val cs = MaterialTheme.colorScheme
+    return when (kind) {
+        FileKind.FOLDER -> cs.primaryContainer to cs.onPrimaryContainer
+        FileKind.IMAGE -> cs.tertiaryContainer to cs.onTertiaryContainer
+        FileKind.VIDEO -> cs.secondaryContainer to cs.onSecondaryContainer
+        FileKind.AUDIO -> cs.tertiaryContainer to cs.onTertiaryContainer
+        FileKind.ARCHIVE -> cs.surfaceContainerHighest to cs.primary
+        FileKind.APK -> cs.primaryContainer to cs.onPrimaryContainer
+        FileKind.DOCUMENT -> cs.secondaryContainer to cs.onSecondaryContainer
+        FileKind.OTHER -> cs.surfaceContainerHighest to cs.onSurfaceVariant
+    }
+}
+
+/** 构造面包屑分段（标签名 -> 目标路径，null 表示不可跳转） */
+private fun buildBreadcrumbs(path: String, root: PaneRoot): List<Pair<String, String?>> {
+    if (path.isBlank()) return listOf("设备根目录" to null)
+    if (root == PaneRoot.Local && path.startsWith("/storage/emulated/0")) {
+        val rest = path.removePrefix("/storage/emulated/0").trim('/').split('/').filter { it.isNotEmpty() }
+        val out = mutableListOf<Pair<String, String?>>("内部存储" to "/storage/emulated/0")
+        var acc = "/storage/emulated/0"
+        rest.forEach { seg ->
+            acc = "$acc/$seg"
+            out += seg to acc
+        }
+        return out
+    }
+    if (path.startsWith("/")) {
+        val parts = path.trim('/').split('/').filter { it.isNotEmpty() }
+        val out = mutableListOf<Pair<String, String?>>("/" to "/")
+        var acc = ""
+        parts.forEach { seg ->
+            acc = "$acc/$seg"
+            out += seg to acc
+        }
+        return out
+    }
+    // Windows 远程路径，如 C:/Users/demo
+    val clean = path.trimEnd('/')
+    val parts = clean.split('/').filter { it.isNotEmpty() }
+    if (parts.isEmpty()) return listOf(path to null)
+    val out = mutableListOf<Pair<String, String?>>()
+    var acc = ""
+    parts.forEachIndexed { idx, seg ->
+        acc = if (idx == 0) "$seg/" else "${acc.trimEnd('/')}/$seg"
+        out += seg to acc
+    }
+    return out
 }
