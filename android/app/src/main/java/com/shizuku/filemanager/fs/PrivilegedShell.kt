@@ -76,6 +76,14 @@ object ShizukuBridge {
         }
     }
 
+    fun addPermissionListener(listener: Shizuku.OnRequestPermissionResultListener) {
+        runCatching { Shizuku.addRequestPermissionResultListener(listener) }
+    }
+
+    fun removePermissionListener(listener: Shizuku.OnRequestPermissionResultListener) {
+        runCatching { Shizuku.removeRequestPermissionResultListener(listener) }
+    }
+
     fun exec(cmd: String): String? = runCatching {
         if (shellService == null) bindIfReady()
         shellService?.exec(cmd)

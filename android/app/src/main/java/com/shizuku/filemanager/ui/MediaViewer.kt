@@ -2,6 +2,7 @@ package com.shizuku.filemanager.ui
 
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -49,6 +50,7 @@ import java.io.File
 @OptIn(UnstableApi::class)
 @Composable
 fun MediaViewerOverlay(request: MediaOpenRequest, onClose: () -> Unit) {
+    BackHandler(onBack = onClose)
     Box(
         modifier = Modifier
             .fillMaxSize()

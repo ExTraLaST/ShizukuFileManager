@@ -2,7 +2,9 @@ package com.shizuku.filemanager
 
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Environment
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
@@ -16,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.FileOutputStream
 
@@ -33,8 +36,16 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     private val repo = AppRepository(appCtx)
     val messageStore = MessageStore(appCtx.filesDir)
 
+    /** 内部存储根目录（包含 Download / Documents / DCIM 等公共目录） */
+    val internalStorageRoot: String = runCatching {
+        Environment.getExternalStorageDirectory()?.absolutePath?.trimEnd('/')?.ifBlank { null }
+    }.getOrNull() ?: "/storage/emulated/0"
+
     private val _settings = MutableStateFlow(repo.loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _hasPrivilegedAccess = MutableStateFlow(false)
+    val hasPrivilegedAccess: StateFlow<Boolean> = _hasPrivilegedAccess.asStateFlow()
 
     private val _bookmarks = MutableStateFlow(repo.loadBookmarks())
     val bookmarks: StateFlow<List<Bookmark>> = _bookmarks.asStateFlow()
@@ -47,8 +58,8 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
     private val _panes = MutableStateFlow(
         listOf(
-            PaneState(id = "pane-0", tabs = listOf(TabState(title = "内部存储", path = "/storage/emulated/0"))),
-            PaneState(id = "pane-1", tabs = listOf(TabState(title = "Download", path = "/storage/emulated/0/Download")))
+            PaneState(id = "pane-0", tabs = listOf(TabState(title = "内部存储", path = internalStorageRoot))),
+            PaneState(id = "pane-1", tabs = listOf(TabState(title = "Download", path = "$internalStorageRoot/Download")))
         )
     )
     val panes: StateFlow<List<PaneState>> = _panes.asStateFlow()
@@ -74,9 +85,18 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     private val localFs = LocalFileSystem { _settings.value.workMode }
     private var transferJob: Job? = null
 
+    private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
+        if (grantResult == PackageManager.PERMISSION_GRANTED) {
+            ShizukuBridge.bindIfReady()
+        }
+        refreshPrivilegedAccess()
+    }
+
     init {
         AudioPlaybackController.connect(appCtx)
         messageStore.prune(_settings.value.messageRetention)
+        ShizukuBridge.addPermissionListener(shizukuPermissionListener)
+        refreshPrivilegedAccess()
         reloadPane(0)
         reloadPane(1)
         if (_settings.value.linkServerEnabled && _settings.value.linkServerPassword.isNotBlank()) {
@@ -87,6 +107,78 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
                 _unreadCounts.value = messageStore.unreadCounts()
                 showToast("${it.from.ifBlank { "互联设备" }} 发来新消息")
             }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        ShizukuBridge.removePermissionListener(shizukuPermissionListener)
+    }
+
+    fun normalizeLocalPath(path: String): String {
+        val trimmed = path.trimEnd('/')
+        return if (trimmed.isEmpty()) "/" else trimmed
+    }
+
+    fun isInsideInternalStorage(path: String): Boolean {
+        val norm = normalizeLocalPath(path)
+        return norm == internalStorageRoot || norm.startsWith("$internalStorageRoot/")
+    }
+
+    /** 当前是否已实际获得 Shizuku 或 Root 提权权限 */
+    fun hasEffectivePrivilegedAccess(): Boolean = when (_settings.value.workMode) {
+        WorkMode.NORMAL -> false
+        WorkMode.SHIZUKU -> ShizukuBridge.hasPermission()
+        WorkMode.ROOT -> _hasPrivilegedAccess.value
+    }
+
+    /** 异步刷新 Shizuku/Root 权限状态；无权限时自动将超出内部存储的本地标签页收回到内部存储目录 */
+    fun refreshPrivilegedAccess() {
+        viewModelScope.launch {
+            val mode = _settings.value.workMode
+            val granted = withContext(Dispatchers.IO) {
+                when (mode) {
+                    WorkMode.NORMAL -> false
+                    WorkMode.SHIZUKU -> {
+                        val ok = ShizukuBridge.hasPermission()
+                        if (ok) ShizukuBridge.bindIfReady()
+                        ok
+                    }
+                    WorkMode.ROOT -> RootShell.isRootAvailable()
+                }
+            }
+            _hasPrivilegedAccess.value = granted
+            if (!granted) {
+                clampLocalTabsToInternalStorage()
+            }
+        }
+    }
+
+    private fun clampLocalTabsToInternalStorage() {
+        val panesToReload = mutableListOf<Int>()
+        val updated = _panes.value.mapIndexed { paneIdx, pane ->
+            var changed = false
+            val newTabs = pane.tabs.map { tab ->
+                if (tab.root == PaneRoot.Local && !isInsideInternalStorage(tab.path)) {
+                    changed = true
+                    tab.copy(
+                        path = internalStorageRoot,
+                        title = "内部存储",
+                        selectedPaths = emptySet(),
+                        filterText = "",
+                        isSearchMode = false,
+                        searchQuery = ""
+                    )
+                } else tab
+            }
+            if (changed) {
+                panesToReload.add(paneIdx)
+                pane.copy(tabs = newTabs)
+            } else pane
+        }
+        if (panesToReload.isNotEmpty()) {
+            _panes.value = updated
+            panesToReload.forEach { reloadPane(it) }
         }
     }
 
@@ -116,10 +208,16 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         val next = transform(_settings.value)
         _settings.value = next
         repo.saveSettings(next)
-        if (next.workMode == WorkMode.SHIZUKU) {
+        if (next.layoutMode == LayoutMode.SINGLE) {
+            _activePaneIndex.value = 0
+        }
+        if (next.workMode == WorkMode.NORMAL) {
+            _hasPrivilegedAccess.value = false
+        } else if (next.workMode == WorkMode.SHIZUKU) {
             if (!ShizukuBridge.hasPermission()) ShizukuBridge.requestPermission()
             else ShizukuBridge.bindIfReady()
         }
+        refreshPrivilegedAccess()
         if (next.linkServerEnabled && next.linkServerPassword.isNotBlank()) {
             LinkServerService.start(appCtx)
         } else {
@@ -133,7 +231,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
     fun addTab(paneIdx: Int) {
         updatePane(paneIdx) { p ->
-            val newTab = TabState(title = "内部存储", path = "/storage/emulated/0")
+            val newTab = TabState(title = "内部存储", path = internalStorageRoot)
             p.copy(tabs = p.tabs + newTab, activeTabIndex = p.tabs.size)
         }
         reloadPane(paneIdx)
@@ -156,15 +254,27 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun navigate(paneIdx: Int, root: PaneRoot, path: String, title: String? = null) {
+        val resolvedPath = if (root == PaneRoot.Local) {
+            val norm = normalizeLocalPath(path)
+            if (!hasEffectivePrivilegedAccess() && !isInsideInternalStorage(norm)) {
+                showToast("未获得 Shizuku/Root 权限，仅可访问内部存储目录")
+                return
+            }
+            norm
+        } else path
+
         updateActiveTab(paneIdx) { t ->
             t.copy(
                 root = root,
-                path = path,
-                title = title ?: path.trimEnd('/').substringAfterLast('/').ifBlank {
-                    when (root) {
-                        PaneRoot.Local -> "根目录 /"
-                        is PaneRoot.Smb -> root.server.name
-                        is PaneRoot.Link -> root.device.name
+                path = resolvedPath,
+                title = title ?: when {
+                    root == PaneRoot.Local && resolvedPath == internalStorageRoot -> "内部存储"
+                    else -> resolvedPath.trimEnd('/').substringAfterLast('/').ifBlank {
+                        when (root) {
+                            PaneRoot.Local -> "根目录 /"
+                            is PaneRoot.Smb -> root.server.name
+                            is PaneRoot.Link -> root.device.name
+                        }
                     }
                 },
                 selectedPaths = emptySet(),
@@ -176,27 +286,63 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         reloadPane(paneIdx)
     }
 
-    fun goUp(paneIdx: Int) {
-        val tab = _panes.value[paneIdx].activeTab
-        if (tab.isSearchMode) {
-            updateActiveTab(paneIdx) { it.copy(isSearchMode = false, searchQuery = "") }
-            reloadPane(paneIdx)
-            return
-        }
-        when (val r = tab.root) {
+    /** 判断指定窗格当前是否还能返回上一层级（无 Shizuku/Root 权限时本地目录上限为内部存储根目录） */
+    fun canGoUp(paneIdx: Int): Boolean {
+        val tab = _panes.value.getOrNull(paneIdx)?.activeTab ?: return false
+        if (tab.isSearchMode) return true
+        return when (tab.root) {
             PaneRoot.Local -> {
-                if (tab.path == "/" || tab.path.isBlank()) return
-                val parent = File(tab.path).parent ?: "/"
-                navigate(paneIdx, PaneRoot.Local, parent)
+                val norm = normalizeLocalPath(tab.path)
+                if (!hasEffectivePrivilegedAccess()) {
+                    norm.startsWith("$internalStorageRoot/")
+                } else {
+                    norm != "/" && norm.isNotBlank()
+                }
+            }
+            is PaneRoot.Smb -> tab.path.trimEnd('/').isNotEmpty()
+            is PaneRoot.Link -> tab.path.isNotBlank()
+        }
+    }
+
+    /** 返回上一层级；返回 true 表示已处理导航，false 表示已处于最顶层目录 */
+    fun goUp(paneIdx: Int): Boolean {
+        val tab = _panes.value.getOrNull(paneIdx)?.activeTab ?: return false
+        if (tab.isSearchMode) {
+            updateActiveTab(paneIdx) { it.copy(isSearchMode = false, searchQuery = "", filterText = "") }
+            reloadPane(paneIdx)
+            return true
+        }
+        return when (val r = tab.root) {
+            PaneRoot.Local -> {
+                val norm = normalizeLocalPath(tab.path)
+                if (!hasEffectivePrivilegedAccess()) {
+                    if (norm == internalStorageRoot) return false
+                    if (!isInsideInternalStorage(norm)) {
+                        navigate(paneIdx, PaneRoot.Local, internalStorageRoot, "内部存储")
+                        return true
+                    }
+                    val parent = normalizeLocalPath(File(norm).parent ?: internalStorageRoot)
+                    val target = if (isInsideInternalStorage(parent)) parent else internalStorageRoot
+                    navigate(paneIdx, PaneRoot.Local, target, if (target == internalStorageRoot) "内部存储" else null)
+                    true
+                } else {
+                    if (norm == "/" || norm.isBlank()) return false
+                    val parent = normalizeLocalPath(File(norm).parent ?: "/")
+                    navigate(paneIdx, PaneRoot.Local, parent, if (parent == internalStorageRoot) "内部存储" else null)
+                    true
+                }
             }
             is PaneRoot.Smb -> {
                 val clean = tab.path.trimEnd('/')
+                if (clean.isEmpty()) return false
                 val parent = clean.substringBeforeLast('/', "")
                 navigate(paneIdx, r, if (parent.isBlank()) "/" else parent)
+                true
             }
             is PaneRoot.Link -> {
                 val clean = tab.path.trimEnd('/')
-                if (clean.isBlank() || clean == "/" || Regex("^[A-Za-z]:$").matches(clean)) {
+                if (clean.isBlank()) return false
+                if (clean == "/" || Regex("^[A-Za-z]:$").matches(clean)) {
                     navigate(paneIdx, r, "", r.device.name)
                 } else {
                     val idx = clean.lastIndexOf('/')
@@ -207,6 +353,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     navigate(paneIdx, r, parent)
                 }
+                true
             }
         }
     }

@@ -1,5 +1,6 @@
 package com.shizuku.filemanager.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -40,9 +41,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.shizuku.filemanager.FileManagerViewModel
 import com.shizuku.filemanager.fs.ThumbnailLoader
 import com.shizuku.filemanager.model.*
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
@@ -56,14 +61,27 @@ import java.io.File
 @Composable
 fun MainScreen(vm: FileManagerViewModel) {
     val settings by vm.settings.collectAsState()
+    val hasPrivileged by vm.hasPrivilegedAccess.collectAsState()
     val panes by vm.panes.collectAsState()
-    val activePaneIdx by vm.activePaneIndex.collectAsState()
+    val rawActivePaneIdx by vm.activePaneIndex.collectAsState()
+    val activePaneIdx = if (settings.layoutMode == LayoutMode.SINGLE) 0 else rawActivePaneIdx
     val bookmarks by vm.bookmarks.collectAsState()
     val smbServers by vm.smbServers.collectAsState()
     val linkDevices by vm.linkDevices.collectAsState()
     val unreadCounts by vm.unreadCounts.collectAsState()
     val mediaRequest by vm.mediaRequest.collectAsState()
     val toast by vm.toast.collectAsState()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshPrivilegedAccess()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
@@ -80,10 +98,62 @@ fun MainScreen(vm: FileManagerViewModel) {
     var compressReq by remember { mutableStateOf<Pair<File, List<File>>?>(null) }
     var renameTarget by remember { mutableStateOf<Pair<Int, FileItem>?>(null) }
     var showMkdir by remember { mutableStateOf(false) }
+    var backExitArmed by remember { mutableStateOf(false) }
 
     val activePane = panes.getOrElse(activePaneIdx) { panes.first() }
     val activeTab = activePane.activeTab
     val selectedCount = activeTab.selectedPaths.size
+
+    val canGoUpActive = remember(
+        activePaneIdx,
+        activeTab.root,
+        activeTab.path,
+        activeTab.isSearchMode,
+        hasPrivileged,
+        settings.workMode
+    ) {
+        vm.canGoUp(activePaneIdx)
+    }
+
+    LaunchedEffect(backExitArmed) {
+        if (backExitArmed) {
+            delay(2000L)
+            backExitArmed = false
+        }
+    }
+
+    LaunchedEffect(activePaneIdx, activeTab.root, activeTab.path) {
+        backExitArmed = false
+    }
+
+    val hasInAppBackAction = showOverflowMenu ||
+        drawerState.isOpen ||
+        selectedCount > 0 ||
+        activeTab.isSearchMode ||
+        activeTab.filterText.isNotBlank() ||
+        canGoUpActive
+
+    // 拦截系统侧滑/返回键：优先关闭菜单/抽屉/多选/搜索，再逐级返回上级目录；
+    // 无 Shizuku/Root 权限时最多返回至内部存储目录，在顶层目录双击返回退出应用
+    BackHandler(enabled = hasInAppBackAction || !backExitArmed) {
+        when {
+            showOverflowMenu -> showOverflowMenu = false
+            drawerState.isOpen -> scope.launch { drawerState.close() }
+            selectedCount > 0 -> vm.clearSelection(activePaneIdx)
+            activeTab.isSearchMode -> vm.goUp(activePaneIdx)
+            activeTab.filterText.isNotBlank() -> vm.setFilter(activePaneIdx, "")
+            vm.goUp(activePaneIdx) -> Unit
+            else -> {
+                backExitArmed = true
+                val msg = if (activeTab.root == PaneRoot.Local && !hasPrivileged) {
+                    "已在内部存储目录，再按一次返回退出"
+                } else {
+                    "已在顶层目录，再按一次返回退出"
+                }
+                vm.showToast(msg)
+            }
+        }
+    }
 
     LaunchedEffect(toast) {
         toast?.let {
@@ -809,6 +879,11 @@ private fun PaneView(
 
         // MD3 紧凑胶囊搜索栏
         var queryDraft by remember(tab.id) { mutableStateOf(tab.filterText) }
+        LaunchedEffect(tab.path, tab.root, tab.isSearchMode, tab.filterText) {
+            if (tab.filterText.isEmpty() && !tab.isSearchMode && queryDraft.isNotEmpty()) {
+                queryDraft = ""
+            }
+        }
         Surface(
             shape = CircleShape,
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -886,6 +961,10 @@ private fun PaneView(
         }
 
         // 面包屑路径导航 + 排序/刷新工具行
+        val hasPrivileged by vm.hasPrivilegedAccess.collectAsState()
+        val canGoUp = remember(paneIdx, tab.root, tab.path, tab.isSearchMode, hasPrivileged) {
+            vm.canGoUp(paneIdx)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -894,6 +973,7 @@ private fun PaneView(
         ) {
             IconButton(
                 onClick = { vm.setActivePane(paneIdx); vm.goUp(paneIdx) },
+                enabled = canGoUp,
                 modifier = Modifier.size(34.dp)
             ) {
                 Icon(Icons.Rounded.ArrowUpward, "上级目录", modifier = Modifier.size(18.dp))
@@ -908,8 +988,8 @@ private fun PaneView(
                     .padding(horizontal = 2.dp)
             ) {
                 val displayPath = tab.path.ifBlank { tab.title }
-                val segments = remember(displayPath, tab.root) {
-                    buildBreadcrumbs(displayPath, tab.root)
+                val segments = remember(displayPath, tab.root, vm.internalStorageRoot) {
+                    buildBreadcrumbs(displayPath, tab.root, vm.internalStorageRoot)
                 }
                 segments.forEachIndexed { idx, (label, targetPath) ->
                     if (idx > 0) {
@@ -1360,12 +1440,18 @@ private fun fileKindTonalColors(kind: FileKind): Pair<Color, Color> {
 }
 
 /** 构造面包屑分段（标签名 -> 目标路径，null 表示不可跳转） */
-private fun buildBreadcrumbs(path: String, root: PaneRoot): List<Pair<String, String?>> {
+private fun buildBreadcrumbs(
+    path: String,
+    root: PaneRoot,
+    internalRoot: String = "/storage/emulated/0"
+): List<Pair<String, String?>> {
     if (path.isBlank()) return listOf("设备根目录" to null)
-    if (root == PaneRoot.Local && path.startsWith("/storage/emulated/0")) {
-        val rest = path.removePrefix("/storage/emulated/0").trim('/').split('/').filter { it.isNotEmpty() }
-        val out = mutableListOf<Pair<String, String?>>("内部存储" to "/storage/emulated/0")
-        var acc = "/storage/emulated/0"
+    val normInternal = internalRoot.trimEnd('/').ifEmpty { "/storage/emulated/0" }
+    val normPath = path.trimEnd('/').ifEmpty { "/" }
+    if (root == PaneRoot.Local && (normPath == normInternal || normPath.startsWith("$normInternal/"))) {
+        val rest = normPath.removePrefix(normInternal).trim('/').split('/').filter { it.isNotEmpty() }
+        val out = mutableListOf<Pair<String, String?>>("内部存储" to normInternal)
+        var acc = normInternal
         rest.forEach { seg ->
             acc = "$acc/$seg"
             out += seg to acc
