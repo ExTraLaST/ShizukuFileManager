@@ -3,6 +3,7 @@ package com.shizuku.filemanager.fs
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,8 @@ import android.os.Environment
 import android.os.IBinder
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
+import com.shizuku.filemanager.MainActivity
+import com.shizuku.filemanager.R
 import com.shizuku.filemanager.data.AppRepository
 import com.shizuku.filemanager.data.MessageStore
 import com.shizuku.filemanager.model.Bookmark
@@ -610,11 +613,27 @@ class LinkServerService : Service() {
         }
     }
 
+    private fun createOpenAppIntent(requestCode: Int): PendingIntent {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            requestCode,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun buildServerNotification(port: Int): Notification =
         NotificationCompat.Builder(this, CH_SERVER)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setSmallIcon(R.drawable.ic_stat_shizuku)
+            .setColor(0xFF45619D.toInt())
             .setContentTitle("Shizuku 互联服务运行中")
             .setContentText("端口 $port · 允许局域网设备访问本机与收发消息")
+            .setContentIntent(createOpenAppIntent(NOTIF_ID_SERVER))
             .setOngoing(true)
             .build()
 
@@ -622,9 +641,11 @@ class LinkServerService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         val body = msg.text.ifBlank { msg.attachment?.let { "发来附件：${it.name}" } ?: "发来一条消息" }
         val notif = NotificationCompat.Builder(this, CH_MESSAGE)
-            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setSmallIcon(R.drawable.ic_stat_shizuku)
+            .setColor(0xFF45619D.toInt())
             .setContentTitle("${msg.from.ifBlank { "互联设备" }} 发来消息")
             .setContentText(body)
+            .setContentIntent(createOpenAppIntent(msg.id.hashCode()))
             .setAutoCancel(true)
             .build()
         nm.notify(msg.id.hashCode(), notif)
