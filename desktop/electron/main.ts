@@ -1669,10 +1669,20 @@ interface CreateWindowOptions {
   height?: number;
 }
 
+function getWindowIcon(): Electron.NativeImage | undefined {
+  for (const name of ['icon.ico', 'icon.png']) {
+    const p = findBundledExe(name);
+    if (!p) continue;
+    const img = nativeImage.createFromPath(p);
+    if (!img.isEmpty()) return img;
+  }
+  return undefined;
+}
+
 function createWindow(opts?: CreateWindowOptions): BrowserWindow {
   const s = loadSettings();
   if (s.theme) nativeTheme.themeSource = s.theme;
-  const appIcon = findBundledExe('icon.ico') || findBundledExe('icon.png') || undefined;
+  const winIcon = getWindowIcon();
 
   const win = new BrowserWindow({
     width: opts?.width ?? 1360,
@@ -1683,7 +1693,7 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
     minWidth: 920,
     minHeight: 600,
     frame: false,
-    ...(appIcon ? { icon: appIcon } : {}),
+    ...(winIcon ? { icon: winIcon } : {}),
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#191a1c' : '#f3f3f3',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -1692,6 +1702,10 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
       webSecurity: false, // 允许加载本地 file:/// 缩略图缓存
     },
   });
+
+  if (winIcon) {
+    win.setIcon(winIcon);
+  }
 
   const winId = win.id;
   const wcId = win.webContents.id;
@@ -1734,6 +1748,10 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
 nativeTheme.on('updated', () => {
   broadcastToWindows('theme:updated', nativeTheme.shouldUseDarkColors);
 });
+
+if (process.platform === 'win32') {
+  app.setAppUserModelId('com.shizuku.filemanager.desktop');
+}
 
 app.whenReady().then(async () => {
   ensureDeviceId();
