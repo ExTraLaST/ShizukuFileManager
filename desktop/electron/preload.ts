@@ -2,7 +2,7 @@
  * Electron Preload 桥接层
  * 通过 contextBridge 向 React 渲染进程暴露类型安全的全量 IPC 接口。
  */
-import { contextBridge, ipcRenderer, clipboard } from 'electron';
+import { contextBridge, ipcRenderer, clipboard, webUtils } from 'electron';
 
 export const desktopApi = {
   // 本机文件系统
@@ -212,6 +212,18 @@ export const desktopApi = {
     return () => ipcRenderer.off('win:maximize-changed', listener);
   },
   copyText: (t: string) => clipboard.writeText(t),
+  getPathForFile: (file: File) => {
+    try {
+      return webUtils.getPathForFile(file) || '';
+    } catch {
+      return (file as File & { path?: string }).path || '';
+    }
+  },
+  startDrag: (paths: string[]) => ipcRenderer.send('fs:startDrag', paths),
+  getRemoteDragUrl: (
+    conn: { host: string; port: number; password: string },
+    wirePath: string,
+  ): string | null => ipcRenderer.sendSync('link:dragDownloadUrl', { conn, wirePath }),
 };
 
 contextBridge.exposeInMainWorld('api', desktopApi);

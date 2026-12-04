@@ -440,7 +440,22 @@ export const App: React.FC = () => {
     }
   };
 
-  // 拖放传输
+  // 防止把外部文件误拖到非文件列表区域时触发浏览器默认打开行为
+  useEffect(() => {
+    const preventFileNav = (e: DragEvent) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener('dragover', preventFileNav);
+    window.addEventListener('drop', preventFileNav);
+    return () => {
+      window.removeEventListener('dragover', preventFileNav);
+      window.removeEventListener('drop', preventFileNav);
+    };
+  }, []);
+
+  // 拖放传输（支持应用内跨窗格拖放以及从桌面/系统资源管理器拖入本机或互联设备）
   const handleDropTransfer = async (
     payload: { srcKind: 'local' | 'remote'; srcDeviceId?: string; items: FileItem[] },
     dstKind: 'local' | 'remote',
@@ -448,39 +463,68 @@ export const App: React.FC = () => {
     destDir: string,
     copy: boolean,
   ) => {
+    if (!payload.items.length || !destDir) return;
     const mode: 'copy' | 'cut' =
       copy || payload.srcKind !== dstKind || payload.srcDeviceId !== dstDeviceId ? 'copy' : 'cut';
-    if (payload.srcKind === 'local' && dstKind === 'local') {
-      const paths = payload.items.map((i) => i.path);
-      if (mode === 'cut') await window.api.move(paths, destDir);
-      else await window.api.copy(paths, destDir);
-      setRefreshToken((n) => n + 1);
-      return;
+    try {
+      if (payload.srcKind === 'local' && dstKind === 'local') {
+        const paths = payload.items.map((i) => i.path);
+        const ok =
+          mode === 'cut'
+            ? await window.api.move(paths, destDir)
+            : await window.api.copy(paths, destDir);
+        if (!ok) {
+          notify('拖放操作失败');
+          return;
+        }
+        setRefreshToken((n) => n + 1);
+        notify(`${mode === 'cut' ? '已移动' : '已复制'} ${paths.length} 项`);
+        return;
+      }
+      const srcDev = getDevice(payload.srcDeviceId);
+      const dstDev = getDevice(dstDeviceId);
+      if (payload.srcKind === 'remote' && !srcDev) {
+        notify('未找到源互联设备');
+        return;
+      }
+      if (dstKind === 'remote' && !dstDev) {
+        notify('未找到目标互联设备');
+        return;
+      }
+      const res = await window.api.linkTransfer({
+        id: `drop-${Date.now()}`,
+        mode,
+        srcKind: payload.srcKind,
+        srcConn: srcDev
+          ? { host: srcDev.host, port: srcDev.port, password: srcDev.password }
+          : undefined,
+        sources: payload.items.map((i) => ({
+          path: i.path,
+          name: i.name,
+          isDirectory: i.isDirectory,
+          size: i.size,
+        })),
+        dstKind,
+        dstConn: dstDev
+          ? { host: dstDev.host, port: dstDev.port, password: dstDev.password }
+          : undefined,
+        destDir,
+      });
+      setTransfer(null);
+      if (res.ok) {
+        setRefreshToken((n) => n + 1);
+        notify(
+          dstKind === 'remote' && dstDev
+            ? `已传输 ${payload.items.length} 项到 ${dstDev.name}`
+            : `已完成传输 ${payload.items.length} 项`,
+        );
+      } else {
+        notify(res.error || '拖放传输失败');
+      }
+    } catch (e) {
+      setTransfer(null);
+      notify((e as Error).message || '拖放传输失败');
     }
-    const srcDev = getDevice(payload.srcDeviceId);
-    const dstDev = getDevice(dstDeviceId);
-    const res = await window.api.linkTransfer({
-      id: `drop-${Date.now()}`,
-      mode,
-      srcKind: payload.srcKind,
-      srcConn: srcDev
-        ? { host: srcDev.host, port: srcDev.port, password: srcDev.password }
-        : undefined,
-      sources: payload.items.map((i) => ({
-        path: i.path,
-        name: i.name,
-        isDirectory: i.isDirectory,
-        size: i.size,
-      })),
-      dstKind,
-      dstConn: dstDev
-        ? { host: dstDev.host, port: dstDev.port, password: dstDev.password }
-        : undefined,
-      destDir,
-    });
-    setTransfer(null);
-    if (res.ok) setRefreshToken((n) => n + 1);
-    else notify(res.error || '拖放传输失败');
   };
 
   return (

@@ -287,6 +287,19 @@ export function createMediaProxy(options: { resolveHost?: () => string | null } 
     return `http://${streamHost()}:${p}/stream/${id}/${encodeURIComponent(base)}`;
   }
 
+  function registerSync(conn: LinkConnection, wirePath: string): string | null {
+    if (!server || !port) return null;
+    prune();
+    const id = crypto.randomBytes(16).toString('hex');
+    registrations.set(id, {
+      conn: { host: conn.host, port: conn.port || 8898, password: conn.password || '' },
+      wirePath,
+      lastUsed: Date.now(),
+    });
+    const base = wirePath.replace(/\/+$/, '').split('/').pop() || 'file';
+    return `http://127.0.0.1:${port}/stream/${id}/${encodeURIComponent(base)}`;
+  }
+
   async function stop(): Promise<void> {
     if (!server) return;
     const s = server;
@@ -305,6 +318,7 @@ export function createMediaProxy(options: { resolveHost?: () => string | null } 
   return {
     ensureStarted,
     streamUrl,
+    registerSync,
     probe: probeStream,
     stop,
     get port() {

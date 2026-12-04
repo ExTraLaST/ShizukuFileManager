@@ -8,6 +8,7 @@ import {
   ipcMain,
   shell,
   nativeTheme,
+  nativeImage,
   Notification,
   dialog,
   screen,
@@ -1359,7 +1360,27 @@ function registerIpc() {
       activeTransfers.set(req.id, ctrl);
       const tracker = createRateTracker();
       let doneBytes = 0;
-      const totalBytes = req.sources.reduce((acc, s) => acc + (s.size || 0), 0);
+      const calcLocalSize = async (p: string): Promise<number> => {
+        try {
+          const st = await fsp.stat(p);
+          if (!st.isDirectory()) return st.size;
+          let sum = 0;
+          for (const ent of await fsp.readdir(p)) {
+            sum += await calcLocalSize(path.join(p, ent));
+          }
+          return sum;
+        } catch {
+          return 0;
+        }
+      };
+      let totalBytes = req.sources.reduce((acc, s) => acc + (s.size || 0), 0);
+      if (req.srcKind === 'local') {
+        let computed = 0;
+        for (const s of req.sources) {
+          computed += await calcLocalSize(s.path);
+        }
+        if (computed > 0) totalBytes = computed;
+      }
       let doneCount = 0;
 
       const emit = (currentFile: string, extraBytes = 0) => {
@@ -1593,6 +1614,49 @@ function registerIpc() {
     const err = await shell.openPath(p);
     return err ? { ok: false, error: err } : { ok: true };
   });
+
+  // 原生拖出到系统桌面 / Windows 资源管理器 / 其他应用
+  let cachedDragIcon: Electron.NativeImage | null = null;
+  const getDragIcon = (): Electron.NativeImage => {
+    if (cachedDragIcon && !cachedDragIcon.isEmpty()) return cachedDragIcon;
+    const pngPath = findBundledExe('icon.png');
+    if (pngPath) {
+      const img = nativeImage.createFromPath(pngPath);
+      if (!img.isEmpty()) {
+        cachedDragIcon = img.resize({ width: 32, height: 32 });
+        return cachedDragIcon;
+      }
+    }
+    // 兜底非空 1x1 PNG，确保 Electron startDrag 永不因空图标失败
+    cachedDragIcon = nativeImage.createFromDataURL(
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    );
+    return cachedDragIcon;
+  };
+
+  ipcMain.on('fs:startDrag', (event, paths: string[]) => {
+    if (!Array.isArray(paths) || !paths.length) return;
+    const valid = paths.filter((p) => typeof p === 'string' && p.length > 0 && fs.existsSync(p));
+    if (!valid.length) return;
+    try {
+      event.sender.startDrag({
+        file: valid[0],
+        files: valid,
+        icon: getDragIcon(),
+      });
+    } catch {}
+  });
+
+  ipcMain.on(
+    'link:dragDownloadUrl',
+    (event, req: { conn?: LinkConnection; wirePath?: string } | null) => {
+      if (!req?.conn || !req.wirePath) {
+        event.returnValue = null;
+        return;
+      }
+      event.returnValue = mediaProxy.registerSync(req.conn, req.wirePath);
+    },
+  );
 }
 
 // ---------------- 窗口创建与生命周期 ----------------
@@ -1653,6 +1717,12 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
   });
 
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  // 防止把外部文件误拖放到窗口边缘时触发 Chromium 跳转打开文件
+  win.webContents.on('will-navigate', (e, url) => {
+    if (devUrl && url.startsWith(devUrl)) return;
+    e.preventDefault();
+  });
+
   if (devUrl) {
     win.loadURL(devUrl);
   } else {
@@ -1672,6 +1742,8 @@ app.whenReady().then(async () => {
   if (s.qaNames && typeof s.qaNames === 'object') cachedQaNames = s.qaNames;
 
   registerIpc();
+  // 预热本地流代理，支持从互联设备标签页直接拖出文件到系统桌面 / 资源管理器
+  mediaProxy.ensureStarted().catch(() => {});
   createWindow();
 
   try {

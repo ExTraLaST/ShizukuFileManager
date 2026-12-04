@@ -300,6 +300,12 @@ export interface DesktopApi {
   onTabReceivedFromWindow(cb: (p: { tab: PaneTab }) => void): () => void;
   onMaximizeChanged(cb: (m: boolean) => void): () => void;
   copyText(t: string): void;
+  getPathForFile(file: File): string;
+  startDrag(paths: string[]): void;
+  getRemoteDragUrl(
+    conn: { host: string; port: number; password: string },
+    wirePath: string,
+  ): string | null;
 }
 
 declare global {

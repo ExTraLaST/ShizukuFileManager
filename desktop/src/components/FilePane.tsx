@@ -617,14 +617,73 @@ export const FilePane: React.FC<FilePaneProps> = ({
     return <File size={sz} color="var(--text-secondary)" />;
   };
 
+  const isExternalFileDrag = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types || []).includes('Files');
+
+  const isInternalFileDrag = (e: React.DragEvent) =>
+    Array.from(e.dataTransfer.types || []).includes('application/x-shizuku-files');
+
+  const isAnyFileDrag = (e: React.DragEvent) => isInternalFileDrag(e) || isExternalFileDrag(e);
+
+  const normalizeLocalDir = (p: string) => p.replace(/[\\/]+$/, '').toLowerCase();
+
+  const localParentDir = (p: string) => {
+    const clean = p.replace(/[\\/]+$/, '');
+    const sep = Math.max(clean.lastIndexOf('\\'), clean.lastIndexOf('/'));
+    if (sep < 0) return '';
+    if (sep === 2 && /^[A-Za-z]:/.test(clean)) return clean.slice(0, 3);
+    return clean.slice(0, sep);
+  };
+
+  const extractExternalFiles = (e: React.DragEvent): FileItem[] => {
+    const files = Array.from(e.dataTransfer.files || []);
+    const seen = new Set<string>();
+    const out: FileItem[] = [];
+    for (const f of files) {
+      const p =
+        (typeof window.api.getPathForFile === 'function' ? window.api.getPathForFile(f) : '') ||
+        (f as File & { path?: string }).path ||
+        '';
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      const name = f.name || baseName(p);
+      out.push({
+        name,
+        path: p,
+        isDirectory: false,
+        size: f.size || 0,
+        mtime: f.lastModified || 0,
+        extension: extOf(name),
+      });
+    }
+    return out;
+  };
+
   const handleDragStart = (item: FileItem, e: React.DragEvent) => {
     if (tab.kind === 'thispc') return;
     const dragItems = selected.has(item.path) ? selectedItems : [item];
+    if (tab.kind === 'local') {
+      // 使用 Electron 原生 startDrag：同时支持拖到系统桌面、Windows 资源管理器、其他应用及本软件内任意窗格/互联设备
+      e.preventDefault();
+      window.api.startDrag(dragItems.map((i) => i.path));
+      return;
+    }
     e.dataTransfer.setData(
       'application/x-shizuku-files',
       JSON.stringify({ srcKind: tab.kind, srcDeviceId: tab.deviceId, items: dragItems }),
     );
     e.dataTransfer.effectAllowed = 'copyMove';
+    // 单文件从互联设备拖出到系统桌面 / 资源管理器时，通过 Chromium DownloadURL 走本地流代理直接落盘
+    if (dragItems.length === 1 && !dragItems[0].isDirectory && device) {
+      const url = window.api.getRemoteDragUrl(
+        { host: device.host, port: device.port, password: device.password },
+        dragItems[0].path,
+      );
+      if (url) {
+        const safeName = dragItems[0].name.replace(/[:\\/*?"<>|\r\n]/g, '_');
+        e.dataTransfer.setData('DownloadURL', `application/octet-stream:${safeName}:${url}`);
+      }
+    }
   };
 
   const isTabDrag = (e: React.DragEvent) =>
@@ -640,7 +699,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
     return null;
   };
 
-  const handleDrop = (e: React.DragEvent, destOverride?: string) => {
+  const handleDrop = (e: React.DragEvent, destOverride?: string, targetTabOverride?: PaneTab) => {
     e.preventDefault();
     setDragOver(false);
     setTabDropTarget(null);
@@ -650,14 +709,47 @@ export const FilePane: React.FC<FilePaneProps> = ({
       onMoveTab(tabPayload, paneId);
       return;
     }
-    if (tab.kind === 'thispc') return;
-    const dest = destOverride || tab.path;
-    if (!dest) return;
+    const targetTab = targetTabOverride || tab;
+    if (targetTab.kind === 'thispc') return;
+    const dest = destOverride ?? targetTab.path;
     const raw = e.dataTransfer.getData('application/x-shizuku-files');
     if (raw) {
-      const payload = JSON.parse(raw);
-      onDropTransfer(payload, tab.kind, tab.deviceId, dest, e.ctrlKey);
+      if (!dest) {
+        onNotify('请先进入目标目录，或直接拖放到某个远程文件夹/存储卷上');
+        return;
+      }
+      try {
+        const payload = JSON.parse(raw);
+        onDropTransfer(payload, targetTab.kind, targetTab.deviceId, dest, e.ctrlKey);
+      } catch {}
+      return;
     }
+
+    // 处理从系统桌面 / Windows 资源管理器（以及本机原生 startDrag）拖入的文件与文件夹
+    const externalItems = extractExternalFiles(e);
+    if (!externalItems.length) return;
+    if (!dest) {
+      onNotify('请先进入目标目录，或直接拖放到某个远程文件夹/存储卷上');
+      return;
+    }
+    if (targetTab.kind === 'local') {
+      const destNorm = normalizeLocalDir(dest);
+      const valid = externalItems.filter((it) => {
+        const itemNorm = normalizeLocalDir(it.path);
+        const parentNorm = normalizeLocalDir(localParentDir(it.path));
+        return itemNorm !== destNorm && parentNorm !== destNorm;
+      });
+      if (!valid.length) return;
+      onDropTransfer({ srcKind: 'local', items: valid }, 'local', undefined, dest, !e.shiftKey);
+      return;
+    }
+    onDropTransfer(
+      { srcKind: 'local', items: externalItems },
+      'remote',
+      targetTab.deviceId,
+      dest,
+      true,
+    );
   };
 
   return (
@@ -728,24 +820,37 @@ export const FilePane: React.FC<FilePaneProps> = ({
                 setDraggingTabId(t.id);
               }}
               onDragOver={(e) => {
-                if (!isTabDrag(e)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                e.dataTransfer.dropEffect = 'move';
-                const rect = e.currentTarget.getBoundingClientRect();
-                const after = e.clientX > rect.left + rect.width / 2;
-                setTabDropTarget({ index: after ? idx + 1 : idx });
+                if (isTabDrag(e)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'move';
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const after = e.clientX > rect.left + rect.width / 2;
+                  setTabDropTarget({ index: after ? idx + 1 : idx });
+                  return;
+                }
+                if (isAnyFileDrag(e) && t.kind !== 'thispc' && t.path) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  e.dataTransfer.dropEffect = 'copy';
+                }
               }}
               onDrop={(e) => {
                 const payload = parseTabDrag(e);
-                if (!payload) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const rect = e.currentTarget.getBoundingClientRect();
-                const after = e.clientX > rect.left + rect.width / 2;
-                const targetIdx = after ? idx + 1 : idx;
-                setTabDropTarget(null);
-                onMoveTab(payload, paneId, targetIdx);
+                if (payload) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const after = e.clientX > rect.left + rect.width / 2;
+                  const targetIdx = after ? idx + 1 : idx;
+                  setTabDropTarget(null);
+                  onMoveTab(payload, paneId, targetIdx);
+                  return;
+                }
+                if (isAnyFileDrag(e) && t.kind !== 'thispc' && t.path) {
+                  e.stopPropagation();
+                  handleDrop(e, t.path, t);
+                }
               }}
               onDragEnd={(e) => {
                 setDraggingTabId(null);
@@ -920,7 +1025,10 @@ export const FilePane: React.FC<FilePaneProps> = ({
             e.dataTransfer.dropEffect = 'move';
             setTabDropTarget({ index: null, paneBody: true });
           } else {
-            setDragOver(true);
+            if (isExternalFileDrag(e)) {
+              e.dataTransfer.dropEffect = tab.kind === 'thispc' ? 'none' : 'copy';
+            }
+            setDragOver(tab.kind !== 'thispc');
           }
         }}
         onDragLeave={(e) => {
@@ -1037,6 +1145,17 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     <div
                       key={qa.path}
                       className="drive-card"
+                      onDragOver={(e) => {
+                        if (!isAnyFileDrag(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'copy';
+                      }}
+                      onDrop={(e) => {
+                        if (!isAnyFileDrag(e)) return;
+                        e.stopPropagation();
+                        handleDrop(e, qa.path);
+                      }}
                       onClick={() =>
                         onNavigate(tab.id, {
                           kind: 'remote',
@@ -1067,6 +1186,17 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     <div
                       key={r.path}
                       className="drive-card"
+                      onDragOver={(e) => {
+                        if (!isAnyFileDrag(e)) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        e.dataTransfer.dropEffect = 'copy';
+                      }}
+                      onDrop={(e) => {
+                        if (!isAnyFileDrag(e)) return;
+                        e.stopPropagation();
+                        handleDrop(e, r.path);
+                      }}
                       onClick={() =>
                         onNavigate(tab.id, {
                           kind: 'remote',
@@ -1127,10 +1257,14 @@ export const FilePane: React.FC<FilePaneProps> = ({
                     draggable
                     onDragStart={(e) => handleDragStart(item, e)}
                     onDragOver={(e) => {
-                      if (item.isDirectory) e.preventDefault();
+                      if (item.isDirectory && isAnyFileDrag(e)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
+                      }
                     }}
                     onDrop={(e) => {
-                      if (item.isDirectory) {
+                      if (item.isDirectory && isAnyFileDrag(e)) {
                         e.stopPropagation();
                         handleDrop(e, item.path);
                       }
@@ -1175,6 +1309,19 @@ export const FilePane: React.FC<FilePaneProps> = ({
                   key={item.path}
                   draggable
                   onDragStart={(e) => handleDragStart(item, e)}
+                  onDragOver={(e) => {
+                    if (item.isDirectory && isAnyFileDrag(e)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (item.isDirectory && isAnyFileDrag(e)) {
+                      e.stopPropagation();
+                      handleDrop(e, item.path);
+                    }
+                  }}
                   className={`list-item ${selected.has(item.path) ? 'selected' : ''}`}
                   onClick={(e) => handleSelectItem(item, e)}
                   onDoubleClick={() => openItem(item)}
@@ -1205,6 +1352,19 @@ export const FilePane: React.FC<FilePaneProps> = ({
                   key={item.path}
                   draggable
                   onDragStart={(e) => handleDragStart(item, e)}
+                  onDragOver={(e) => {
+                    if (item.isDirectory && isAnyFileDrag(e)) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (item.isDirectory && isAnyFileDrag(e)) {
+                      e.stopPropagation();
+                      handleDrop(e, item.path);
+                    }
+                  }}
                   className={`icon-card ${selected.has(item.path) ? 'selected' : ''}`}
                   onClick={(e) => handleSelectItem(item, e)}
                   onDoubleClick={() => openItem(item)}
