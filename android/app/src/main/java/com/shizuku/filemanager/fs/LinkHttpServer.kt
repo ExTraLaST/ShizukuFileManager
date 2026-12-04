@@ -8,6 +8,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Environment
 import android.os.IBinder
@@ -558,6 +563,8 @@ class LinkHttpServer(
  */
 class LinkServerService : Service() {
     private var server: LinkHttpServer? = null
+    private var currentPort: Int = 8898
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -572,8 +579,10 @@ class LinkServerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        currentPort = settings.linkServerPort
         ensureChannels()
-        startForeground(NOTIF_ID_SERVER, buildServerNotification(settings.linkServerPort))
+        startForeground(NOTIF_ID_SERVER, buildServerNotification(currentPort))
+        registerNetworkWatcher()
 
         server?.stop()
         val msgStore = MessageStore(filesDir)
@@ -596,9 +605,95 @@ class LinkServerService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterNetworkWatcher()
         server?.stop()
         server = null
         super.onDestroy()
+    }
+
+    private fun registerNetworkWatcher() {
+        if (networkCallback != null) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = refreshServerNotification()
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                refreshServerNotification()
+            override fun onLost(network: Network) = refreshServerNotification()
+        }
+        runCatching {
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                .build()
+            cm.registerNetworkCallback(req, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun unregisterNetworkWatcher() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    private fun refreshServerNotification() {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(NOTIF_ID_SERVER, buildServerNotification(currentPort))
+        }
+    }
+
+    private fun resolveLocalIpv4Addresses(): List<String> {
+        val ordered = LinkedHashSet<String>()
+        // 1. 优先从当前 Wi-Fi / 有线网卡 LinkProperties 获取局域网 IPv4
+        runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val net = cm?.activeNetwork
+            val caps = net?.let { cm.getNetworkCapabilities(it) }
+            val isLan = caps != null && (
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                )
+            if (isLan && net != null) {
+                cm.getLinkProperties(net)?.linkAddresses?.forEach { la ->
+                    val addr = la.address
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        addr.hostAddress?.takeIf { it.isNotBlank() }?.let { ordered.add(it) }
+                    }
+                }
+            }
+        }
+        // 2. 补充枚举网卡（兼容手机热点 ap*/swlan* 或无 ConnectivityManager 权限场景）
+        runCatching {
+            val candidates = mutableListOf<Pair<Int, String>>()
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+                val name = (nif.name ?: "").lowercase()
+                if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet") || name.startsWith("ccmni")) {
+                    continue
+                }
+                val priority = when {
+                    name.startsWith("wlan") || name.startsWith("eth") -> 0
+                    name.startsWith("ap") || name.startsWith("swlan") -> 1
+                    else -> 2
+                }
+                val addrs = nif.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        val privBonus = if (addr.isSiteLocalAddress) 0 else 10
+                        candidates.add((priority + privBonus) to ip)
+                    }
+                }
+            }
+            candidates.sortedBy { it.first }.forEach { ordered.add(it.second) }
+        }
+        return ordered.toList()
     }
 
     private fun ensureChannels() {
@@ -627,15 +722,30 @@ class LinkServerService : Service() {
         )
     }
 
-    private fun buildServerNotification(port: Int): Notification =
-        NotificationCompat.Builder(this, CH_SERVER)
+    private fun buildServerNotification(port: Int): Notification {
+        val ips = resolveLocalIpv4Addresses()
+        val summary = if (ips.isNotEmpty()) {
+            "${ips.first()}:$port · 允许局域网设备访问本机"
+        } else {
+            "未连接局域网 · 端口 $port"
+        }
+        val expanded = if (ips.size > 1) {
+            ips.joinToString("\n") { "$it:$port" } + "\n允许局域网设备访问本机与收发消息"
+        } else if (ips.size == 1) {
+            "本机地址：${ips.first()}:$port\n允许局域网设备访问本机与收发消息"
+        } else {
+            "端口：$port（当前未检测到局域网 IPv4 地址）"
+        }
+        return NotificationCompat.Builder(this, CH_SERVER)
             .setSmallIcon(R.drawable.ic_stat_shizuku)
             .setColor(0xFF45619D.toInt())
             .setContentTitle("Shizuku 互联服务运行中")
-            .setContentText("端口 $port · 允许局域网设备访问本机与收发消息")
+            .setContentText(summary)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(expanded))
             .setContentIntent(createOpenAppIntent(NOTIF_ID_SERVER))
             .setOngoing(true)
             .build()
+    }
 
     private fun notifyIncomingMessage(msg: LinkMessage) {
         val nm = getSystemService(NotificationManager::class.java)
