@@ -4,9 +4,12 @@ import android.app.Activity
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.ripple.RippleAlpha
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -101,10 +104,18 @@ private val ShizukuTypography = Typography(
     labelSmall = TextStyle(fontSize = 11.sp, lineHeight = 14.sp, fontWeight = FontWeight.Medium)
 )
 
+private val PixelRippleAlpha = RippleAlpha(
+    draggedAlpha = 0.16f,
+    focusedAlpha = 0.12f,
+    hoveredAlpha = 0.08f,
+    pressedAlpha = 0.18f
+)
+
 /**
- * Material 3（Material You）完整主题体系：
- * 支持 Android 12+ 动态取色、SurfaceContainer 色阶层次、圆角形状规范及状态栏深浅色自适应。
+ * Material 3（Material You / PixelOS）完整主题体系：
+ * 支持 Android 12+ 动态取色、SurfaceContainer 色阶层次、圆角形状规范、PixelOS 动态色调波纹及状态栏深浅色自适应。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ShizukuTheme(
     themeMode: ThemeMode,
@@ -135,10 +146,20 @@ fun ShizukuTheme(
         }
     }
 
+    val rippleConfig = remember(colorScheme.primary) {
+        RippleConfiguration(
+            color = colorScheme.primary,
+            rippleAlpha = PixelRippleAlpha
+        )
+    }
+
     MaterialTheme(
         colorScheme = colorScheme,
         typography = ShizukuTypography,
-        shapes = ShizukuShapes,
-        content = content
-    )
+        shapes = ShizukuShapes
+    ) {
+        CompositionLocalProvider(LocalRippleConfiguration provides rippleConfig) {
+            content()
+        }
+    }
 }

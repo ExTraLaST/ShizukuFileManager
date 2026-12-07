@@ -1,6 +1,8 @@
 package com.shizuku.filemanager.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -8,6 +10,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -37,6 +40,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -462,11 +466,18 @@ fun MainScreen(vm: FileManagerViewModel) {
             },
             floatingActionButton = {
                 if (selectedCount == 0 && (activeTab.root == PaneRoot.Local || activeTab.path.isNotBlank())) {
+                    val fabInteraction = remember { MutableInteractionSource() }
+                    val fabView = LocalView.current
                     FloatingActionButton(
-                        onClick = { showMkdir = true },
+                        onClick = {
+                            PixelHaptics.action(fabView)
+                            showMkdir = true
+                        },
+                        interactionSource = fabInteraction,
                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        shape = RoundedCornerShape(16.dp)
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.pixelPressScale(fabInteraction, pressedScale = 0.92f)
                     ) {
                         Icon(Icons.Rounded.CreateNewFolder, contentDescription = "新建文件夹")
                     }
@@ -820,6 +831,7 @@ private fun PaneView(
                 } else Modifier
             )
     ) {
+        val paneView = LocalView.current
         // MD3 胶囊多标签栏
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -832,11 +844,23 @@ private fun PaneView(
         ) {
             pane.tabs.forEachIndexed { idx, t ->
                 val selected = idx == pane.activeTabIndex
+                val tabInteraction = remember(t.id) { MutableInteractionSource() }
+                val tabBg by animateColorAsState(
+                    targetValue = if (selected) MaterialTheme.colorScheme.secondaryContainer
+                    else MaterialTheme.colorScheme.surfaceContainer,
+                    animationSpec = tween(160),
+                    label = "tabBg"
+                )
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = if (selected) MaterialTheme.colorScheme.secondaryContainer
-                    else MaterialTheme.colorScheme.surfaceContainer,
-                    onClick = { vm.setActivePane(paneIdx); vm.selectTab(paneIdx, idx) }
+                    color = tabBg,
+                    interactionSource = tabInteraction,
+                    modifier = Modifier.pixelPressScale(tabInteraction, pressedScale = 0.94f),
+                    onClick = {
+                        PixelHaptics.tap(paneView)
+                        vm.setActivePane(paneIdx)
+                        vm.selectTab(paneIdx, idx)
+                    }
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -854,7 +878,10 @@ private fun PaneView(
                         if (pane.tabs.size > 1) {
                             Spacer(Modifier.width(4.dp))
                             IconButton(
-                                onClick = { vm.closeTab(paneIdx, idx) },
+                                onClick = {
+                                    PixelHaptics.tap(paneView)
+                                    vm.closeTab(paneIdx, idx)
+                                },
                                 modifier = Modifier.size(20.dp)
                             ) {
                                 Icon(
@@ -869,9 +896,16 @@ private fun PaneView(
                     }
                 }
             }
+            val addTabInteraction = remember { MutableInteractionSource() }
             FilledTonalIconButton(
-                onClick = { vm.addTab(paneIdx) },
-                modifier = Modifier.size(32.dp)
+                onClick = {
+                    PixelHaptics.tap(paneView)
+                    vm.addTab(paneIdx)
+                },
+                interactionSource = addTabInteraction,
+                modifier = Modifier
+                    .size(32.dp)
+                    .pixelPressScale(addTabInteraction, pressedScale = 0.90f)
             ) {
                 Icon(Icons.Rounded.Add, "新建标签", modifier = Modifier.size(18.dp))
             }
@@ -940,6 +974,7 @@ private fun PaneView(
                 if (queryDraft.isNotEmpty()) {
                     IconButton(
                         onClick = {
+                            PixelHaptics.tap(paneView)
                             queryDraft = ""
                             vm.setFilter(paneIdx, "")
                             if (tab.isSearchMode) vm.reloadPane(paneIdx)
@@ -951,7 +986,10 @@ private fun PaneView(
                 }
                 if (tab.root == PaneRoot.Local && queryDraft.isNotBlank()) {
                     FilledTonalIconButton(
-                        onClick = { vm.startLocalSearch(paneIdx, queryDraft) },
+                        onClick = {
+                            PixelHaptics.tap(paneView)
+                            vm.startLocalSearch(paneIdx, queryDraft)
+                        },
                         modifier = Modifier.size(30.dp)
                     ) {
                         Icon(Icons.Rounded.TravelExplore, "递归搜索", modifier = Modifier.size(16.dp))
@@ -972,7 +1010,11 @@ private fun PaneView(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(
-                onClick = { vm.setActivePane(paneIdx); vm.goUp(paneIdx) },
+                onClick = {
+                    PixelHaptics.tap(paneView)
+                    vm.setActivePane(paneIdx)
+                    vm.goUp(paneIdx)
+                },
                 enabled = canGoUp,
                 modifier = Modifier.size(34.dp)
             ) {
@@ -1007,11 +1049,14 @@ private fun PaneView(
                         fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
                         color = if (isLast) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = targetPath != null && !isLast) {
+                            .pixelClickable(
+                                shape = RoundedCornerShape(10.dp),
+                                enabled = targetPath != null && !isLast,
+                                pressedScale = 0.94f
+                            ) {
                                 targetPath?.let { vm.navigate(paneIdx, tab.root, it, label) }
                             }
-                            .padding(horizontal = 6.dp, vertical = 4.dp)
+                            .padding(horizontal = 7.dp, vertical = 5.dp)
                     )
                 }
             }
@@ -1177,7 +1222,7 @@ private fun PaneView(
     }
 }
 
-/** 高性能 MD3 列表行组件（无重型 Checkbox，点击图标位即可勾选，副标题预缓存） */
+/** 高性能 MD3 / PixelOS 列表行组件（弹性按压、动态色波纹、触觉反馈，副标题预缓存） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileListRow(
@@ -1198,26 +1243,50 @@ private fun FileListRow(
         }
     }
 
-    val containerColor = if (isSelected) {
-        MaterialTheme.colorScheme.secondaryContainer
-    } else {
-        Color.Transparent
-    }
+    val rowInteraction = remember { MutableInteractionSource() }
+    val badgeInteraction = remember { MutableInteractionSource() }
+    val view = LocalView.current
+    val rowShape = RoundedCornerShape(16.dp)
+    val containerColor by animateColorAsState(
+        targetValue = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
+        animationSpec = tween(160),
+        label = "fileRowBg"
+    )
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .pixelPressScale(rowInteraction, pressedScale = 0.975f)
+            .clip(rowShape)
             .background(containerColor)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .combinedClickable(
+                interactionSource = rowInteraction,
+                indication = ripple(bounded = true, color = MaterialTheme.colorScheme.primary),
+                onClick = {
+                    PixelHaptics.tap(view)
+                    onClick()
+                },
+                onLongClick = {
+                    PixelHaptics.longPress(view)
+                    onLongClick()
+                }
+            )
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
                 .size(44.dp)
+                .pixelPressScale(badgeInteraction, pressedScale = 0.90f)
                 .clip(RoundedCornerShape(12.dp))
-                .clickable(onClick = onToggleSelect),
+                .clickable(
+                    interactionSource = badgeInteraction,
+                    indication = ripple(bounded = true, color = MaterialTheme.colorScheme.primary),
+                    onClick = {
+                        PixelHaptics.tap(view)
+                        onToggleSelect()
+                    }
+                ),
             contentAlignment = Alignment.Center
         ) {
             if (isSelected) {
@@ -1264,7 +1333,7 @@ private fun FileListRow(
     }
 }
 
-/** 高性能 MD3 网格卡片组件 */
+/** 高性能 MD3 / PixelOS 网格卡片组件（弹性微缩、表层动态色波纹与触觉反馈） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileGridCard(
@@ -1279,19 +1348,41 @@ private fun FileGridCard(
         if (item.isDirectory) "文件夹" else formatFileSize(item.size)
     }
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) MaterialTheme.colorScheme.secondaryContainer
+    val cardInteraction = remember { MutableInteractionSource() }
+    val view = LocalView.current
+    val cardShape = RoundedCornerShape(16.dp)
+    val cardColor by animateColorAsState(
+        targetValue = if (isSelected) MaterialTheme.colorScheme.secondaryContainer
         else MaterialTheme.colorScheme.surfaceContainerLow,
+        animationSpec = tween(160),
+        label = "fileGridBg"
+    )
+
+    Surface(
+        shape = cardShape,
+        color = cardColor,
         tonalElevation = if (isSelected) 2.dp else 0.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .pixelPressScale(cardInteraction, pressedScale = 0.95f)
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.padding(10.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    interactionSource = cardInteraction,
+                    indication = ripple(bounded = true, color = MaterialTheme.colorScheme.primary),
+                    onClick = {
+                        PixelHaptics.tap(view)
+                        onClick()
+                    },
+                    onLongClick = {
+                        PixelHaptics.longPress(view)
+                        onLongClick()
+                    }
+                )
+                .padding(10.dp)
         ) {
             Box(contentAlignment = Alignment.TopEnd) {
                 FileThumbBadge(

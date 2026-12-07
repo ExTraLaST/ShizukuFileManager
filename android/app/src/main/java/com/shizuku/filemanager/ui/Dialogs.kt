@@ -206,8 +206,14 @@ private fun SheetActionRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 24.dp, vertical = 13.dp)
+            .padding(horizontal = 12.dp, vertical = 2.dp)
+            .pixelClickable(
+                shape = RoundedCornerShape(14.dp),
+                pressedScale = 0.975f,
+                rippleColor = tint,
+                onClick = onClick
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
         Spacer(Modifier.width(16.dp))
@@ -746,8 +752,10 @@ fun ChatDialog(vm: FileManagerViewModel, device: LinkServerConfig, onDismiss: ()
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                                                 modifier = Modifier
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .clickable {
+                                                    .pixelClickable(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        pressedScale = 0.92f
+                                                    ) {
                                                         clipboardManager.setText(AnnotatedString(m.text))
                                                         copiedMsgId = m.id
                                                         Toast.makeText(context, "已复制消息", Toast.LENGTH_SHORT).show()
