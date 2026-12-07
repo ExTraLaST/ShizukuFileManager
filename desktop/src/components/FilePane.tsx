@@ -167,6 +167,17 @@ export const FilePane: React.FC<FilePaneProps> = ({
     y: number;
     targetItem: FileItem | null;
   } | null>(null);
+  const [ctxSize, setCtxSize] = useState<{
+    loading: boolean;
+    error?: boolean;
+    bytes: number;
+    files: number;
+    dirs: number;
+    truncated: boolean;
+    count: number;
+    hasDir: boolean;
+    isSingleDir: boolean;
+  } | null>(null);
   const [tabCtxMenu, setTabCtxMenu] = useState<{
     x: number;
     y: number;
@@ -389,6 +400,100 @@ export const FilePane: React.FC<FilePaneProps> = ({
     () => displayedItems.filter((i) => selected.has(i.path)),
     [displayedItems, selected],
   );
+
+  // 右键菜单打开时实时计算所选文件/文件夹大小，菜单关闭时立即取消后台扫描
+  useEffect(() => {
+    if (!ctxMenu?.targetItem) {
+      setCtxSize(null);
+      return;
+    }
+    const targets = selectedItems.length ? selectedItems : [ctxMenu.targetItem];
+    const hasDir = targets.some((t) => t.isDirectory);
+    const isSingleDir = targets.length === 1 && targets[0].isDirectory;
+    if (!hasDir) {
+      const totalBytes = targets.reduce((acc, item) => acc + (item.size || 0), 0);
+      setCtxSize({
+        loading: false,
+        bytes: totalBytes,
+        files: targets.length,
+        dirs: 0,
+        truncated: false,
+        count: targets.length,
+        hasDir: false,
+        isSingleDir: false,
+      });
+      return;
+    }
+
+    let active = true;
+    const calcId = `ctx-size-${paneId}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    setCtxSize({
+      loading: true,
+      bytes: 0,
+      files: 0,
+      dirs: 0,
+      truncated: false,
+      count: targets.length,
+      hasDir: true,
+      isSingleDir,
+    });
+
+    const run = async () => {
+      try {
+        let res:
+          | { bytes: number; files: number; dirs: number; truncated: boolean; cancelled?: boolean }
+          | undefined;
+        if (tab.kind === 'local') {
+          res = await window.api.calcSize({
+            id: calcId,
+            paths: targets.map((t) => t.path),
+          });
+        } else if (tab.kind === 'remote' && device) {
+          res = await window.api.linkCalcSize({
+            id: calcId,
+            conn: { host: device.host, port: device.port, password: device.password },
+            items: targets.map((t) => ({
+              path: t.path,
+              isDirectory: t.isDirectory,
+              size: t.size || 0,
+            })),
+          });
+        }
+        if (!active || !res || res.cancelled) return;
+        setCtxSize({
+          loading: false,
+          bytes: res.bytes,
+          files: res.files,
+          dirs: res.dirs,
+          truncated: res.truncated,
+          count: targets.length,
+          hasDir: true,
+          isSingleDir,
+        });
+      } catch {
+        if (!active) return;
+        setCtxSize({
+          loading: false,
+          error: true,
+          bytes: 0,
+          files: 0,
+          dirs: 0,
+          truncated: false,
+          count: targets.length,
+          hasDir: true,
+          isSingleDir,
+        });
+      }
+    };
+    run();
+
+    return () => {
+      active = false;
+      window.api.calcSizeCancel(calcId).catch(() => {});
+    };
+    // 仅在右键菜单开关或目标上下文切换时触发，避免后台自动刷新打断正在进行的文件夹大小计算
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ctxMenu, tab.kind, device?.id, paneId]);
 
   // 排序切换
   const toggleSort = (field: SortField) => {
@@ -1433,13 +1538,45 @@ export const FilePane: React.FC<FilePaneProps> = ({
           ref={ctxMenuRef}
           className="context-menu"
           style={{
-            left: Math.min(ctxMenu.x, window.innerWidth - 230),
-            top: Math.min(ctxMenu.y, window.innerHeight - 360),
+            left: Math.max(8, Math.min(ctxMenu.x, window.innerWidth - 240)),
+            top: Math.max(8, Math.min(ctxMenu.y, window.innerHeight - 410)),
           }}
           onClick={(e) => e.stopPropagation()}
         >
           {ctxMenu.targetItem ? (
             <>
+              {ctxSize && (
+                <>
+                  <div
+                    className="context-menu-info"
+                    title={
+                      ctxSize.loading || ctxSize.error
+                        ? undefined
+                        : `${ctxSize.truncated ? '超过 ' : ''}${ctxSize.bytes.toLocaleString()} 字节`
+                    }
+                  >
+                    <span className="context-menu-info-size">
+                      {ctxSize.loading
+                        ? ctxSize.count > 1
+                          ? `已选 ${ctxSize.count} 项 · 正在计算大小…`
+                          : '大小：正在计算…'
+                        : ctxSize.error
+                          ? '大小：计算失败'
+                          : ctxSize.count > 1
+                            ? `已选 ${ctxSize.count} ${ctxSize.hasDir ? '项' : '个文件'} · 共 ${ctxSize.truncated ? '> ' : ''}${formatBytes(ctxSize.bytes)}`
+                            : `大小：${ctxSize.truncated ? '> ' : ''}${formatBytes(ctxSize.bytes)}`}
+                    </span>
+                    {!ctxSize.loading && !ctxSize.error && ctxSize.hasDir && (
+                      <span>
+                        {ctxSize.isSingleDir && ctxSize.files === 0 && ctxSize.dirs === 0 && !ctxSize.truncated
+                          ? '空文件夹'
+                          : `${ctxSize.files} 个文件${ctxSize.dirs > 0 ? `，${ctxSize.dirs} 个${ctxSize.isSingleDir ? '' : '子'}文件夹` : ''}${ctxSize.truncated ? '（已截断）' : ''}`}
+                      </span>
+                    )}
+                  </div>
+                  <div className="context-menu-sep" />
+                </>
+              )}
               <button
                 className="context-menu-item"
                 onClick={() => {

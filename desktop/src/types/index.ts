@@ -168,6 +168,25 @@ export interface DesktopApi {
     ctime: number;
     birthtime: number;
   }>;
+  calcSize(req: { id: string; paths: string[] }): Promise<{
+    bytes: number;
+    files: number;
+    dirs: number;
+    truncated: boolean;
+    cancelled?: boolean;
+  }>;
+  linkCalcSize(req: {
+    id: string;
+    conn: { host: string; port: number; password: string };
+    items: Array<{ path: string; isDirectory: boolean; size: number }>;
+  }): Promise<{
+    bytes: number;
+    files: number;
+    dirs: number;
+    truncated: boolean;
+    cancelled?: boolean;
+  }>;
+  calcSizeCancel(id: string): Promise<boolean>;
   fileExtProps(p: string): Promise<Record<string, string>>;
   shellMenu(paths: string[], x: number, y: number): Promise<{ ok: boolean; executed?: boolean; error?: string }>;
   openAs(p: string): Promise<{ ok: boolean; error?: string }>;

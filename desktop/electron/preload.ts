@@ -26,6 +26,13 @@ export const desktopApi = {
   copy: (sources: string[], destDir: string) => ipcRenderer.invoke('fs:copy', sources, destDir),
   move: (sources: string[], destDir: string) => ipcRenderer.invoke('fs:move', sources, destDir),
   stat: (p: string) => ipcRenderer.invoke('fs:stat', p),
+  calcSize: (req: { id: string; paths: string[] }) => ipcRenderer.invoke('fs:calcSize', req),
+  linkCalcSize: (req: {
+    id: string;
+    conn: { host: string; port: number; password: string };
+    items: Array<{ path: string; isDirectory: boolean; size: number }>;
+  }) => ipcRenderer.invoke('link:calcSize', req),
+  calcSizeCancel: (id: string) => ipcRenderer.invoke('fs:calcSizeCancel', id),
   fileExtProps: (p: string) => ipcRenderer.invoke('fs:extProps', p),
   shellMenu: (paths: string[], x: number, y: number) =>
     ipcRenderer.invoke('fs:shellMenu', paths, x, y),

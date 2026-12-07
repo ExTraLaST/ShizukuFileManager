@@ -1044,6 +1044,147 @@ function registerIpc() {
       birthtime: st.birthtimeMs,
     };
   });
+
+  // 递归计算本机/远程文件及文件夹总大小（支持右键菜单关闭时即时取消）
+  const activeSizeCalcs = new Map<string, AbortController>();
+  ipcMain.handle('fs:calcSizeCancel', (_e, id: string) => {
+    const ctrl = activeSizeCalcs.get(id);
+    if (ctrl) {
+      ctrl.abort();
+      activeSizeCalcs.delete(id);
+    }
+    return true;
+  });
+  ipcMain.handle('fs:calcSize', async (_e, req: { id: string; paths: string[] }) => {
+    const ctrl = new AbortController();
+    activeSizeCalcs.set(req.id, ctrl);
+    const MAX_ENTRIES = 200000;
+    const deadline = Date.now() + 8000;
+    let bytes = 0;
+    let files = 0;
+    let dirs = 0;
+    let visited = 0;
+    let truncated = false;
+
+    const walk = async (target: string, isRoot: boolean) => {
+      if (ctrl.signal.aborted || truncated) return;
+      if (visited >= MAX_ENTRIES || Date.now() > deadline) {
+        truncated = true;
+        return;
+      }
+      let st: fs.Stats;
+      try {
+        st = await fsp.lstat(target);
+      } catch {
+        return;
+      }
+      if (st.isSymbolicLink()) return;
+      visited++;
+      if (!st.isDirectory()) {
+        bytes += st.size;
+        files++;
+        return;
+      }
+      if (!isRoot) dirs++;
+      let ents: fs.Dirent[];
+      try {
+        ents = await fsp.readdir(target, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of ents) {
+        if (ctrl.signal.aborted || truncated) return;
+        const full = path.join(target, ent.name);
+        if (ent.isSymbolicLink()) continue;
+        if (ent.isDirectory()) {
+          await walk(full, false);
+        } else {
+          visited++;
+          if (visited >= MAX_ENTRIES || Date.now() > deadline) {
+            truncated = true;
+            return;
+          }
+          try {
+            const fst = await fsp.lstat(full);
+            bytes += fst.size;
+            files++;
+          } catch {}
+        }
+      }
+    };
+
+    try {
+      for (const p of req.paths || []) {
+        await walk(p, true);
+      }
+      return { bytes, files, dirs, truncated, cancelled: ctrl.signal.aborted };
+    } finally {
+      activeSizeCalcs.delete(req.id);
+    }
+  });
+  ipcMain.handle(
+    'link:calcSize',
+    async (
+      _e,
+      req: {
+        id: string;
+        conn: LinkConnection;
+        items: Array<{ path: string; isDirectory: boolean; size: number }>;
+      },
+    ) => {
+      const ctrl = new AbortController();
+      activeSizeCalcs.set(req.id, ctrl);
+      const client = createLinkClient(req.conn);
+      const MAX_DIRS = 300;
+      const deadline = Date.now() + 8000;
+      let bytes = 0;
+      let files = 0;
+      let dirs = 0;
+      let scannedDirs = 0;
+      let truncated = false;
+
+      const walkRemote = async (dirPath: string) => {
+        if (ctrl.signal.aborted || truncated) return;
+        if (scannedDirs >= MAX_DIRS || Date.now() > deadline) {
+          truncated = true;
+          return;
+        }
+        scannedDirs++;
+        let listed;
+        try {
+          listed = await client.list(dirPath, ctrl.signal);
+        } catch {
+          return;
+        }
+        for (const child of listed.items || []) {
+          if (ctrl.signal.aborted || truncated) return;
+          if (child.isDirectory) {
+            dirs++;
+            await walkRemote(child.path);
+          } else {
+            bytes += child.size || 0;
+            files++;
+          }
+        }
+      };
+
+      try {
+        for (const item of req.items || []) {
+          if (ctrl.signal.aborted || truncated) break;
+          if (item.isDirectory) {
+            await walkRemote(item.path);
+          } else {
+            bytes += item.size || 0;
+            files++;
+          }
+        }
+        return { bytes, files, dirs, truncated, cancelled: ctrl.signal.aborted };
+      } finally {
+        activeSizeCalcs.delete(req.id);
+      }
+    },
+  );
+
   ipcMain.handle('fs:extProps', (_e, p: string) => getExtendedProps(p));
   ipcMain.handle('fs:shellMenu', (_e, paths: string[], x: number, y: number) =>
     runShellMenu(paths, x, y),
