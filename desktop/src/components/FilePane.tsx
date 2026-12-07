@@ -215,6 +215,10 @@ export const FilePane: React.FC<FilePaneProps> = ({
     };
   }, []);
 
+  const itemsSig = (list: FileItem[]) =>
+    list.map((i) => `${i.path}|${i.isDirectory ? 1 : 0}|${i.size}|${i.mtime}`).join('\n');
+  const lastSigRef = useRef('');
+
   // 加载目录数据
   const reload = async (silent = false) => {
     const seq = ++loadSeqRef.current;
@@ -224,6 +228,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
     }
     try {
       if (tab.kind === 'thispc') {
+        lastSigRef.current = '';
         setItems([]);
         setThumbs({});
         return;
@@ -241,6 +246,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
         }
         const list = await window.api.list(tab.path);
         if (seq !== loadSeqRef.current) return;
+        const sig = itemsSig(list);
+        if (silent && sig === lastSigRef.current) return;
+        lastSigRef.current = sig;
         setItems(list);
         const thumbCandidates = list
           .filter(isThumbable)
@@ -250,7 +258,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
           window.api.thumbs(thumbCandidates).then((map) => {
             if (seq === loadSeqRef.current) setThumbs(map);
           });
-        } else {
+        } else if (!silent) {
           setThumbs({});
         }
         return;
@@ -285,6 +293,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
           mtime: x.modified,
           extension: x.isDirectory ? '' : extOf(x.name),
         }));
+        const sig = itemsSig(mapped);
+        if (silent && sig === lastSigRef.current) return;
+        lastSigRef.current = sig;
         setItems(mapped);
         const thumbCandidates = mapped
           .filter(isRemoteThumbable)
@@ -294,12 +305,12 @@ export const FilePane: React.FC<FilePaneProps> = ({
           window.api.linkThumbs(conn, thumbCandidates).then((map) => {
             if (seq === loadSeqRef.current) setThumbs(map);
           });
-        } else {
+        } else if (!silent) {
           setThumbs({});
         }
       }
     } catch (e) {
-      if (seq === loadSeqRef.current) {
+      if (seq === loadSeqRef.current && !silent) {
         setError((e as Error).message || '加载失败');
       }
     } finally {
@@ -307,12 +318,16 @@ export const FilePane: React.FC<FilePaneProps> = ({
     }
   };
 
+  const reloadRef = useRef(reload);
+  reloadRef.current = reload;
+
   useEffect(() => {
+    lastSigRef.current = '';
     setSelected(new Set());
     reload();
   }, [tab.kind, tab.path, tab.deviceId, tab.searchMode, tab.searchQuery, refreshToken]);
 
-  // 自动刷新：本机监听 / 映射网络盘与远程轮询
+  // 自动刷新：本机 fs.watch 实时监听 / 映射网络盘与远程目录快速轮询
   useEffect(() => {
     let active = true;
     if (tab.kind === 'local' && tab.path && !tab.searchMode) {
@@ -330,7 +345,7 @@ export const FilePane: React.FC<FilePaneProps> = ({
 
   useEffect(() => {
     const offChanged = window.api.onWatchChanged((p) => {
-      if (p.paneId === paneId) reload(true);
+      if (p.paneId === paneId) reloadRef.current(true);
     });
     const offFailed = window.api.onWatchFailed((p) => {
       if (p.paneId === paneId) setPollMode(true);
@@ -339,13 +354,30 @@ export const FilePane: React.FC<FilePaneProps> = ({
       offChanged();
       offFailed();
     };
-  }, [paneId, tab.kind, tab.path, tab.deviceId]);
+  }, [paneId]);
 
+  // 远程互联 / 网络盘 2s 静默轮询，本机目录 2.5s 轻量兜底同步（确保 Chrome .crdownload 写入大小实时更新）
   useEffect(() => {
-    if (!pollMode) return;
-    const timer = setInterval(() => reload(true), 10000);
-    return () => clearInterval(timer);
-  }, [pollMode, tab.kind, tab.path, tab.deviceId]);
+    if (tab.kind === 'thispc' || tab.searchMode || !tab.path) return;
+    const intervalMs = pollMode ? 2000 : 2500;
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        reloadRef.current(true);
+      }
+    }, intervalMs);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        reloadRef.current(true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [pollMode, tab.kind, tab.path, tab.deviceId, tab.searchMode]);
 
   const displayedItems = useMemo(() => {
     const q = tab.filterText.trim().toLowerCase();

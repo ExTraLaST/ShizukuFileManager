@@ -285,7 +285,7 @@ class LinkFileSystem(private val device: LinkServerConfig) : UnifiedFileSystem {
             }
             return qa + roots
         }
-        return client.list(dirPath).filter { showHidden || !it.name.startsWith(".") }
+        return client.list(dirPath).filter { isVisibleFileName(it.name, showHidden) }
     }
 
     override suspend fun mkdir(parentPath: String, name: String) {

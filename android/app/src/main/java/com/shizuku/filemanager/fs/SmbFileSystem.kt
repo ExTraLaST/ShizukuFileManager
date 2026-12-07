@@ -88,7 +88,7 @@ class SmbFileSystem(private val server: SmbServer, private val activeShare: Stri
                     share.list(rel).mapNotNull { info ->
                         val name = info.fileName
                         if (name == "." || name == "..") return@mapNotNull null
-                        if (!showHidden && name.startsWith(".")) return@mapNotNull null
+                        if (!isVisibleFileName(name, showHidden)) return@mapNotNull null
                         val isDir = (info.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
                         val itemPath = if (rel.isEmpty()) "/$shareName/$name" else "/$shareName/${rel.replace('\\', '/')}/$name"
                         FileItem(

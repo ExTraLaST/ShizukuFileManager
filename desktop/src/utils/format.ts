@@ -58,8 +58,19 @@ export function isArchive(item: FileItem): boolean {
   return ARCHIVE_EXTS.has(ext);
 }
 
+export function isDownloadPendingName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (
+    lower.startsWith('.pending-') ||
+    lower.endsWith('.crdownload') ||
+    lower.endsWith('.part') ||
+    lower.endsWith('.download')
+  );
+}
+
 export function fileTypeLabel(item: FileItem): string {
   if (item.isDirectory) return '文件夹';
+  if (isDownloadPendingName(item.name)) return '下载中文件';
   const ext = (item.extension || extOf(item.name)).toLowerCase();
   if (!ext) return '文件';
   if (IMAGE_EXTS.has(ext)) return `${ext.slice(1).toUpperCase()} 图片`;

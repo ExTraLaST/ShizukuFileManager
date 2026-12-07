@@ -50,6 +50,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.shizuku.filemanager.FileManagerViewModel
 import com.shizuku.filemanager.fs.ThumbnailLoader
+import com.shizuku.filemanager.fs.isDownloadPendingFile
 import com.shizuku.filemanager.model.*
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -79,8 +80,15 @@ fun MainScreen(vm: FileManagerViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                vm.refreshPrivilegedAccess()
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    vm.refreshPrivilegedAccess()
+                    vm.onForegroundChanged(true)
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    vm.onForegroundChanged(false)
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1234,12 +1242,14 @@ private fun FileListRow(
     onLongClick: () -> Unit,
     onToggleSelect: () -> Unit
 ) {
-    val subtitle = remember(item.isDirectory, item.size, item.modified) {
+    val subtitle = remember(item.name, item.isDirectory, item.size, item.modified) {
         if (item.isDirectory) {
             if (item.modified > 0L) "文件夹 · ${formatTime(item.modified)}" else "文件夹"
         } else {
+            val pending = isDownloadPendingFile(item.name)
             val t = formatTime(item.modified)
-            if (t.isNotEmpty()) "${formatFileSize(item.size)} · $t" else formatFileSize(item.size)
+            val prefix = if (pending) "下载中 · ${formatFileSize(item.size)}" else formatFileSize(item.size)
+            if (t.isNotEmpty()) "$prefix · $t" else prefix
         }
     }
 
@@ -1344,8 +1354,12 @@ private fun FileGridCard(
     onClick: () -> Unit,
     onLongClick: () -> Unit
 ) {
-    val sizeLabel = remember(item.isDirectory, item.size) {
-        if (item.isDirectory) "文件夹" else formatFileSize(item.size)
+    val sizeLabel = remember(item.name, item.isDirectory, item.size) {
+        when {
+            item.isDirectory -> "文件夹"
+            isDownloadPendingFile(item.name) -> "下载中 · ${formatFileSize(item.size)}"
+            else -> formatFileSize(item.size)
+        }
     }
 
     val cardInteraction = remember { MutableInteractionSource() }

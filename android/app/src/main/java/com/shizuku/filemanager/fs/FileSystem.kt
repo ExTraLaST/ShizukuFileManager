@@ -11,6 +11,19 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
+/** 判断是否为浏览器/系统下载中的临时文件（如 Android Chrome/MediaStore 的 .pending-*、.crdownload） */
+fun isDownloadPendingFile(name: String): Boolean {
+    val lower = name.lowercase()
+    return lower.startsWith(".pending-") ||
+        lower.endsWith(".crdownload") ||
+        lower.endsWith(".part") ||
+        lower.endsWith(".download")
+}
+
+/** 常规模式下仍显示下载中的 .pending-* 文件，其余点号文件按 showHidden 开关控制 */
+fun isVisibleFileName(name: String, showHidden: Boolean): Boolean =
+    showHidden || !name.startsWith(".") || isDownloadPendingFile(name)
+
 /**
  * 安卓端统一文件系统接口（Local / Root / Shizuku / SMB / Link 统一实现）
  */
@@ -63,7 +76,7 @@ class LocalFileSystem(private val workModeProvider: () -> WorkMode) : UnifiedFil
             val direct = dir.listFiles()
             if (direct != null) {
                 return@withContext direct
-                    .filter { showHidden || !it.name.startsWith(".") }
+                    .filter { isVisibleFileName(it.name, showHidden) }
                     .map { f ->
                         FileItem(
                             name = f.name,

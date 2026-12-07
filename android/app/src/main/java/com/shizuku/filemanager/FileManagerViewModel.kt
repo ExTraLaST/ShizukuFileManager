@@ -15,7 +15,9 @@ import com.shizuku.filemanager.fs.*
 import com.shizuku.filemanager.model.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
@@ -84,6 +86,11 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
     private val localFs = LocalFileSystem { _settings.value.workMode }
     private var transferJob: Job? = null
+    private val paneWatchers = arrayOfNulls<DirectoryWatcher>(2)
+    private val watchedPaths = arrayOfNulls<String>(2)
+    private val reloadJobs = arrayOfNulls<Job>(2)
+    private var pollJob: Job? = null
+    private var isForeground = true
 
     private val shizukuPermissionListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
         if (grantResult == PackageManager.PERMISSION_GRANTED) {
@@ -99,6 +106,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         refreshPrivilegedAccess()
         reloadPane(0)
         reloadPane(1)
+        startForegroundPolling()
         if (_settings.value.linkServerEnabled && _settings.value.linkServerPassword.isNotBlank()) {
             LinkServerService.start(appCtx)
         }
@@ -112,7 +120,85 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
 
     override fun onCleared() {
         super.onCleared()
+        stopAllWatchers()
+        pollJob?.cancel()
         ShizukuBridge.removePermissionListener(shizukuPermissionListener)
+    }
+
+    /** 跟随前后台切换启停目录实时监听与轻量轮询，切回前台时立即静默刷新 */
+    fun onForegroundChanged(foreground: Boolean) {
+        isForeground = foreground
+        if (foreground) {
+            syncAllWatchers()
+            startForegroundPolling()
+            reloadVisiblePanes(silent = true)
+        } else {
+            pollJob?.cancel()
+            pollJob = null
+            stopAllWatchers()
+        }
+    }
+
+    private fun visiblePaneIndices(): List<Int> =
+        if (_settings.value.layoutMode == LayoutMode.SINGLE) listOf(0) else listOf(0, 1)
+
+    private fun reloadVisiblePanes(silent: Boolean) {
+        visiblePaneIndices().forEach { idx ->
+            val tab = _panes.value.getOrNull(idx)?.activeTab ?: return@forEach
+            if (!tab.isSearchMode) {
+                reloadPane(idx, silent = silent)
+            }
+        }
+    }
+
+    private fun startForegroundPolling() {
+        pollJob?.cancel()
+        pollJob = viewModelScope.launch {
+            while (isActive && isForeground) {
+                delay(2500L)
+                if (isForeground) {
+                    reloadVisiblePanes(silent = true)
+                }
+            }
+        }
+    }
+
+    private fun stopWatcher(paneIdx: Int) {
+        if (paneIdx !in paneWatchers.indices) return
+        paneWatchers[paneIdx]?.stop()
+        paneWatchers[paneIdx] = null
+        watchedPaths[paneIdx] = null
+    }
+
+    private fun stopAllWatchers() {
+        for (i in paneWatchers.indices) stopWatcher(i)
+    }
+
+    private fun syncAllWatchers() {
+        for (i in paneWatchers.indices) syncWatcherForPane(i)
+    }
+
+    private fun syncWatcherForPane(paneIdx: Int) {
+        if (paneIdx !in paneWatchers.indices) return
+        if (!isForeground || (paneIdx == 1 && _settings.value.layoutMode == LayoutMode.SINGLE)) {
+            stopWatcher(paneIdx)
+            return
+        }
+        val tab = _panes.value.getOrNull(paneIdx)?.activeTab
+        if (tab == null || tab.root != PaneRoot.Local || tab.isSearchMode || tab.path.isBlank()) {
+            stopWatcher(paneIdx)
+            return
+        }
+        val targetPath = tab.path
+        if (watchedPaths[paneIdx] == targetPath && paneWatchers[paneIdx] != null) return
+        stopWatcher(paneIdx)
+        val watcher = DirectoryWatcher(targetPath) {
+            if (isForeground) reloadPane(paneIdx, silent = true)
+        }
+        if (watcher.start()) {
+            paneWatchers[paneIdx] = watcher
+            watchedPaths[paneIdx] = targetPath
+        }
     }
 
     fun normalizeLocalPath(path: String): String {
@@ -199,6 +285,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         val cur = _panes.value
         if (cur.size >= 2) {
             _panes.value = listOf(cur[1].copy(id = "pane-0"), cur[0].copy(id = "pane-1"))
+            syncAllWatchers()
         }
     }
 
@@ -364,21 +451,53 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         is PaneRoot.Link -> LinkFileSystem(root.device)
     }
 
-    fun reloadPane(paneIdx: Int) {
+    fun reloadPane(paneIdx: Int, silent: Boolean = false) {
         val tab = _panes.value.getOrNull(paneIdx)?.activeTab ?: return
-        viewModelScope.launch {
-            updateActiveTab(paneIdx) { it.copy(loading = true, error = null) }
-            try {
-                val raw = if (tab.isSearchMode && tab.root == PaneRoot.Local && tab.searchQuery.isNotBlank()) {
-                    localFs.searchRecursive(tab.path, tab.searchQuery)
-                } else {
-                    fsFor(tab.root).list(tab.path, _settings.value.showHiddenFiles)
-                }
-                val sorted = sortItems(raw, tab.sortField, tab.sortOrder)
-                updateActiveTab(paneIdx) { it.copy(items = sorted, loading = false, error = null) }
-            } catch (e: Exception) {
-                updateActiveTab(paneIdx) { it.copy(loading = false, error = e.message ?: "加载失败") }
+        syncWatcherForPane(paneIdx)
+        val expectedTabId = tab.id
+        val expectedPath = tab.path
+        val expectedRoot = tab.root
+        val expectedSearch = tab.isSearchMode
+        val expectedQuery = tab.searchQuery
+
+        if (paneIdx in reloadJobs.indices) {
+            reloadJobs[paneIdx]?.cancel()
+        }
+        val job = viewModelScope.launch {
+            if (!silent) {
+                updateActiveTab(paneIdx) { it.copy(loading = true, error = null) }
             }
+            try {
+                val raw = if (expectedSearch && expectedRoot == PaneRoot.Local && expectedQuery.isNotBlank()) {
+                    localFs.searchRecursive(expectedPath, expectedQuery)
+                } else {
+                    fsFor(expectedRoot).list(expectedPath, _settings.value.showHiddenFiles)
+                }
+                val latest = _panes.value.getOrNull(paneIdx)?.activeTab ?: return@launch
+                if (latest.id != expectedTabId || latest.path != expectedPath || latest.root != expectedRoot) {
+                    return@launch
+                }
+                val sorted = sortItems(raw, latest.sortField, latest.sortOrder)
+                if (silent && sorted == latest.items && !latest.loading && latest.error == null) {
+                    return@launch
+                }
+                val validPaths = if (latest.selectedPaths.isNotEmpty()) {
+                    val existing = sorted.mapTo(HashSet(sorted.size)) { it.path }
+                    latest.selectedPaths.filterTo(LinkedHashSet()) { it in existing }
+                } else latest.selectedPaths
+                updateActiveTab(paneIdx) {
+                    it.copy(items = sorted, selectedPaths = validPaths, loading = false, error = null)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!silent) {
+                    updateActiveTab(paneIdx) { it.copy(loading = false, error = e.message ?: "加载失败") }
+                }
+            }
+        }
+        if (paneIdx in reloadJobs.indices) {
+            reloadJobs[paneIdx] = job
         }
     }
 

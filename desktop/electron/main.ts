@@ -925,7 +925,9 @@ function registerIpc() {
         let st: fs.Stats | null = null;
         try {
           st = await fsp.stat(full);
-        } catch {}
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+        }
         const isDirectory = ent.isDirectory() || (st ? st.isDirectory() : false);
         const icon = await iconFor(full, isDirectory);
         return {
@@ -939,7 +941,7 @@ function registerIpc() {
         };
       }),
     );
-    return items;
+    return items.filter((x): x is NonNullable<typeof x> => x !== null);
   });
 
   ipcMain.handle('fs:exists', (_e, p: string) => fs.existsSync(p));

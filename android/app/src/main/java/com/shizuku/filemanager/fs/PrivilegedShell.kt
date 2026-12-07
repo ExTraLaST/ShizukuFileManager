@@ -138,7 +138,7 @@ object ShellParser {
             val nameRaw = parts[7]
             val name = nameRaw.substringBefore(" -> ")
             if (name == "." || name == "..") return@forEach
-            if (!showHidden && name.startsWith(".")) return@forEach
+            if (!isVisibleFileName(name, showHidden)) return@forEach
             val isDir = perms.startsWith("d")
             val size = parts[4].toLongOrNull() ?: 0L
             results.add(
