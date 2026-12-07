@@ -156,6 +156,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
   const [error, setError] = useState('');
   const [addressDraft, setAddressDraft] = useState(tab.path);
   const [dragOver, setDragOver] = useState(false);
+  const [dropFolderTarget, setDropFolderTarget] = useState<{ path: string; name: string } | null>(
+    null,
+  );
   const [tabDropTarget, setTabDropTarget] = useState<{
     index: number | null;
     paneBody?: boolean;
@@ -836,9 +839,41 @@ export const FilePane: React.FC<FilePaneProps> = ({
     return null;
   };
 
+  useEffect(() => {
+    const clearDragState = () => {
+      setDragOver(false);
+      setDropFolderTarget(null);
+      setTabDropTarget(null);
+    };
+    window.addEventListener('dragend', clearDragState);
+    window.addEventListener('drop', clearDragState);
+    return () => {
+      window.removeEventListener('dragend', clearDragState);
+      window.removeEventListener('drop', clearDragState);
+    };
+  }, []);
+
+  const onFolderDragOver = (e: React.DragEvent, folderPath: string, folderName: string) => {
+    if (!isAnyFileDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
+    setDragOver(true);
+    setDropFolderTarget((prev) =>
+      prev?.path === folderPath ? prev : { path: folderPath, name: folderName },
+    );
+  };
+
+  const onFolderDragLeave = (e: React.DragEvent, folderPath: string) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDropFolderTarget((prev) => (prev?.path === folderPath ? null : prev));
+    }
+  };
+
   const handleDrop = (e: React.DragEvent, destOverride?: string, targetTabOverride?: PaneTab) => {
     e.preventDefault();
     setDragOver(false);
+    setDropFolderTarget(null);
     setTabDropTarget(null);
     const tabPayload = parseTabDrag(e);
     if (tabPayload) {
@@ -1150,31 +1185,36 @@ export const FilePane: React.FC<FilePaneProps> = ({
       </div>
 
       {/* 主体内容区 */}
-      <div
-        className={`pane-content ${dragOver ? 'drag-over' : ''}`}
-        onClick={() => setSelected(new Set())}
-        onScroll={() => {
-          if (ctxMenu) setCtxMenu(null);
-        }}
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (isTabDrag(e)) {
-            e.dataTransfer.dropEffect = 'move';
-            setTabDropTarget({ index: null, paneBody: true });
-          } else {
-            if (isExternalFileDrag(e)) {
-              e.dataTransfer.dropEffect = tab.kind === 'thispc' ? 'none' : 'copy';
+      <div className="pane-body-wrap">
+        <div
+          className="pane-content"
+          onClick={() => setSelected(new Set())}
+          onScroll={() => {
+            if (ctxMenu) setCtxMenu(null);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (isTabDrag(e)) {
+              e.dataTransfer.dropEffect = 'move';
+              setDragOver(false);
+              setDropFolderTarget(null);
+              setTabDropTarget({ index: null, paneBody: true });
+            } else if (isAnyFileDrag(e)) {
+              if (isExternalFileDrag(e)) {
+                e.dataTransfer.dropEffect = tab.kind === 'thispc' ? 'none' : 'copy';
+              }
+              setDragOver(tab.kind !== 'thispc');
+              setDropFolderTarget(null);
             }
-            setDragOver(tab.kind !== 'thispc');
-          }
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-            setDragOver(false);
-            setTabDropTarget((prev) => (prev?.paneBody ? null : prev));
-          }
-        }}
-        onDrop={(e) => handleDrop(e)}
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDragOver(false);
+              setDropFolderTarget(null);
+              setTabDropTarget((prev) => (prev?.paneBody ? null : prev));
+            }
+          }}
+          onDrop={(e) => handleDrop(e)}
         onContextMenu={(e) => {
           e.preventDefault();
           setTabCtxMenu(null);
@@ -1281,13 +1321,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
                   {remoteQuickAccess.map((qa) => (
                     <div
                       key={qa.path}
-                      className="drive-card"
-                      onDragOver={(e) => {
-                        if (!isAnyFileDrag(e)) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        e.dataTransfer.dropEffect = 'copy';
-                      }}
+                      className={`drive-card ${dropFolderTarget?.path === qa.path ? 'drop-folder-target' : ''}`}
+                      onDragOver={(e) => onFolderDragOver(e, qa.path, qa.name)}
+                      onDragLeave={(e) => onFolderDragLeave(e, qa.path)}
                       onDrop={(e) => {
                         if (!isAnyFileDrag(e)) return;
                         e.stopPropagation();
@@ -1322,13 +1358,9 @@ export const FilePane: React.FC<FilePaneProps> = ({
                   return (
                     <div
                       key={r.path}
-                      className="drive-card"
-                      onDragOver={(e) => {
-                        if (!isAnyFileDrag(e)) return;
-                        e.preventDefault();
-                        e.stopPropagation();
-                        e.dataTransfer.dropEffect = 'copy';
-                      }}
+                      className={`drive-card ${dropFolderTarget?.path === r.path ? 'drop-folder-target' : ''}`}
+                      onDragOver={(e) => onFolderDragOver(e, r.path, r.name)}
+                      onDragLeave={(e) => onFolderDragLeave(e, r.path)}
                       onDrop={(e) => {
                         if (!isAnyFileDrag(e)) return;
                         e.stopPropagation();
@@ -1388,49 +1420,52 @@ export const FilePane: React.FC<FilePaneProps> = ({
                 </tr>
               </thead>
               <tbody>
-                {displayedItems.map((item) => (
-                  <tr
-                    key={item.path}
-                    draggable
-                    onDragStart={(e) => handleDragStart(item, e)}
-                    onDragOver={(e) => {
-                      if (item.isDirectory && isAnyFileDrag(e)) {
+                {displayedItems.map((item) => {
+                  const isFolderDropTarget = item.isDirectory && dropFolderTarget?.path === item.path;
+                  return (
+                    <tr
+                      key={item.path}
+                      draggable
+                      onDragStart={(e) => handleDragStart(item, e)}
+                      onDragOver={(e) => {
+                        if (item.isDirectory) onFolderDragOver(e, item.path, item.name);
+                      }}
+                      onDragLeave={(e) => {
+                        if (item.isDirectory) onFolderDragLeave(e, item.path);
+                      }}
+                      onDrop={(e) => {
+                        if (item.isDirectory && isAnyFileDrag(e)) {
+                          e.stopPropagation();
+                          handleDrop(e, item.path);
+                        }
+                      }}
+                      className={`file-row ${selected.has(item.path) ? 'selected' : ''} ${isFolderDropTarget ? 'drop-folder-target' : ''}`}
+                      onClick={(e) => handleSelectItem(item, e)}
+                      onDoubleClick={() => openItem(item)}
+                      onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
-                      }
-                    }}
-                    onDrop={(e) => {
-                      if (item.isDirectory && isAnyFileDrag(e)) {
-                        e.stopPropagation();
-                        handleDrop(e, item.path);
-                      }
-                    }}
-                    className={`file-row ${selected.has(item.path) ? 'selected' : ''}`}
-                    onClick={(e) => handleSelectItem(item, e)}
-                    onDoubleClick={() => openItem(item)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      if (!selected.has(item.path)) setSelected(new Set([item.path]));
-                      setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: item });
-                    }}
-                  >
-                    <td>
-                      <div className="name-cell">
-                        {renderIcon(item)}
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {item.name}
-                        </span>
-                      </div>
-                    </td>
-                    <td style={{ color: 'var(--text-secondary)' }}>{formatDate(item.mtime)}</td>
-                    <td style={{ color: 'var(--text-secondary)' }}>{fileTypeLabel(item)}</td>
-                    <td style={{ textAlign: 'right', color: 'var(--text-secondary)' }}>
-                      {item.isDirectory ? '' : formatBytes(item.size)}
-                    </td>
-                  </tr>
-                ))}
+                        if (!selected.has(item.path)) setSelected(new Set([item.path]));
+                        setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: item });
+                      }}
+                    >
+                      <td>
+                        <div className="name-cell">
+                          {renderIcon(item)}
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {item.name}
+                          </span>
+                          {isFolderDropTarget && <span className="folder-drop-tag">拖入此文件夹</span>}
+                        </div>
+                      </td>
+                      <td style={{ color: 'var(--text-secondary)' }}>{formatDate(item.mtime)}</td>
+                      <td style={{ color: 'var(--text-secondary)' }}>{fileTypeLabel(item)}</td>
+                      <td style={{ textAlign: 'right', color: 'var(--text-secondary)' }}>
+                        {item.isDirectory ? '' : formatBytes(item.size)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           )}
@@ -1441,40 +1476,43 @@ export const FilePane: React.FC<FilePaneProps> = ({
           (tab.kind === 'local' || (tab.kind === 'remote' && tab.path)) &&
           tab.viewMode === 'list' && (
             <div className="list-grid">
-              {displayedItems.map((item) => (
-                <div
-                  key={item.path}
-                  draggable
-                  onDragStart={(e) => handleDragStart(item, e)}
-                  onDragOver={(e) => {
-                    if (item.isDirectory && isAnyFileDrag(e)) {
+              {displayedItems.map((item) => {
+                const isFolderDropTarget = item.isDirectory && dropFolderTarget?.path === item.path;
+                return (
+                  <div
+                    key={item.path}
+                    draggable
+                    onDragStart={(e) => handleDragStart(item, e)}
+                    onDragOver={(e) => {
+                      if (item.isDirectory) onFolderDragOver(e, item.path, item.name);
+                    }}
+                    onDragLeave={(e) => {
+                      if (item.isDirectory) onFolderDragLeave(e, item.path);
+                    }}
+                    onDrop={(e) => {
+                      if (item.isDirectory && isAnyFileDrag(e)) {
+                        e.stopPropagation();
+                        handleDrop(e, item.path);
+                      }
+                    }}
+                    className={`list-item ${selected.has(item.path) ? 'selected' : ''} ${isFolderDropTarget ? 'drop-folder-target' : ''}`}
+                    onClick={(e) => handleSelectItem(item, e)}
+                    onDoubleClick={() => openItem(item)}
+                    onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
-                    }
-                  }}
-                  onDrop={(e) => {
-                    if (item.isDirectory && isAnyFileDrag(e)) {
-                      e.stopPropagation();
-                      handleDrop(e, item.path);
-                    }
-                  }}
-                  className={`list-item ${selected.has(item.path) ? 'selected' : ''}`}
-                  onClick={(e) => handleSelectItem(item, e)}
-                  onDoubleClick={() => openItem(item)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (!selected.has(item.path)) setSelected(new Set([item.path]));
-                    setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: item });
-                  }}
-                >
-                  {renderIcon(item)}
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {item.name}
-                  </span>
-                </div>
-              ))}
+                      if (!selected.has(item.path)) setSelected(new Set([item.path]));
+                      setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: item });
+                    }}
+                  >
+                    {renderIcon(item)}
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {item.name}
+                    </span>
+                    {isFolderDropTarget && <span className="folder-drop-tag">拖入</span>}
+                  </div>
+                );
+              })}
             </div>
           )}
 
@@ -1484,40 +1522,68 @@ export const FilePane: React.FC<FilePaneProps> = ({
           (tab.kind === 'local' || (tab.kind === 'remote' && tab.path)) &&
           tab.viewMode === 'icons' && (
             <div className="icons-grid">
-              {displayedItems.map((item) => (
-                <div
-                  key={item.path}
-                  draggable
-                  onDragStart={(e) => handleDragStart(item, e)}
-                  onDragOver={(e) => {
-                    if (item.isDirectory && isAnyFileDrag(e)) {
+              {displayedItems.map((item) => {
+                const isFolderDropTarget = item.isDirectory && dropFolderTarget?.path === item.path;
+                return (
+                  <div
+                    key={item.path}
+                    draggable
+                    onDragStart={(e) => handleDragStart(item, e)}
+                    onDragOver={(e) => {
+                      if (item.isDirectory) onFolderDragOver(e, item.path, item.name);
+                    }}
+                    onDragLeave={(e) => {
+                      if (item.isDirectory) onFolderDragLeave(e, item.path);
+                    }}
+                    onDrop={(e) => {
+                      if (item.isDirectory && isAnyFileDrag(e)) {
+                        e.stopPropagation();
+                        handleDrop(e, item.path);
+                      }
+                    }}
+                    className={`icon-card ${selected.has(item.path) ? 'selected' : ''} ${isFolderDropTarget ? 'drop-folder-target' : ''}`}
+                    onClick={(e) => handleSelectItem(item, e)}
+                    onDoubleClick={() => openItem(item)}
+                    onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      if (isExternalFileDrag(e)) e.dataTransfer.dropEffect = 'copy';
-                    }
-                  }}
-                  onDrop={(e) => {
-                    if (item.isDirectory && isAnyFileDrag(e)) {
-                      e.stopPropagation();
-                      handleDrop(e, item.path);
-                    }
-                  }}
-                  className={`icon-card ${selected.has(item.path) ? 'selected' : ''}`}
-                  onClick={(e) => handleSelectItem(item, e)}
-                  onDoubleClick={() => openItem(item)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    if (!selected.has(item.path)) setSelected(new Set([item.path]));
-                    setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: item });
-                  }}
-                >
-                  <div className="icon-thumb-box">{renderIcon(item, true)}</div>
-                  <div className="icon-card-name">{item.name}</div>
-                </div>
-              ))}
+                      if (!selected.has(item.path)) setSelected(new Set([item.path]));
+                      setCtxMenu({ x: e.clientX, y: e.clientY, targetItem: item });
+                    }}
+                  >
+                    <div className="icon-thumb-box">{renderIcon(item, true)}</div>
+                    <div className="icon-card-name">{item.name}</div>
+                  </div>
+                );
+              })}
             </div>
           )}
+        </div>
+
+        {/* 拖放蒙版与明确的目标文件夹悬浮提示 */}
+        {dragOver && tab.kind !== 'thispc' && (
+          <>
+            <div className={`pane-drop-mask ${dropFolderTarget ? 'folder-mode' : ''}`} />
+            <div className={`pane-drop-pill ${dropFolderTarget ? 'folder-mode' : ''}`}>
+              <Folder size={14} />
+              {dropFolderTarget ? (
+                <>
+                  <span>松开鼠标拖入文件夹：</span>
+                  <span className="pane-drop-pill-name">{dropFolderTarget.name}</span>
+                </>
+              ) : tab.path ? (
+                <>
+                  <span>松开鼠标拖放到当前目录：</span>
+                  <span className="pane-drop-pill-name">
+                    {tab.title || baseName(tab.path) || tab.path}
+                  </span>
+                </>
+              ) : (
+                <span>请拖放到下方的文件夹或存储卷</span>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {/* 底部状态栏 */}
