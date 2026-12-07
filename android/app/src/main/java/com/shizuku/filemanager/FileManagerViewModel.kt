@@ -643,6 +643,10 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         showToast("已${if (isCut) "剪切" else "复制"} ${items.size} 项")
     }
 
+    fun clearClipboard() {
+        _clipboard.value = null
+    }
+
     fun cancelTransfer() {
         transferJob?.cancel()
         _transfer.value = TransferProgress()
@@ -651,10 +655,84 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     /** 粘贴（支持本机/SMB/互联任意跨源传输，带实时进度与速度） */
     fun pasteInto(paneIdx: Int) {
         val clip = _clipboard.value ?: return
-        val dstTab = _panes.value[paneIdx].activeTab
+        val dstTab = _panes.value.getOrNull(paneIdx)?.activeTab ?: return
+        executeTransfer(
+            srcRoot = clip.sourceRoot,
+            dstRoot = dstTab.root,
+            dstPath = dstTab.path,
+            isMove = clip.isCut,
+            items = clip.items,
+            clearClipboardOnDone = clip.isCut
+        )
+    }
+
+    /** 多窗口模式下直接复制或移动到另一个窗口当前目录（不覆盖剪贴板） */
+    fun transferToOtherPane(srcPaneIdx: Int, isMove: Boolean, items: List<FileItem>) {
+        if (items.isEmpty()) return
+        val srcTab = _panes.value.getOrNull(srcPaneIdx)?.activeTab ?: return
+        val dstPaneIdx = if (srcPaneIdx == 0) 1 else 0
+        val dstTab = _panes.value.getOrNull(dstPaneIdx)?.activeTab ?: return
+        executeTransfer(
+            srcRoot = srcTab.root,
+            dstRoot = dstTab.root,
+            dstPath = dstTab.path,
+            isMove = isMove,
+            items = items,
+            clearClipboardOnDone = false,
+            clearSelectionPaneIdx = srcPaneIdx
+        )
+    }
+
+    private fun normalizeComparePath(path: String): String {
+        val trimmed = path.trimEnd('/')
+        return if (trimmed.isEmpty() && path.startsWith("/")) "/" else trimmed
+    }
+
+    private fun parentComparePath(normPath: String): String {
+        val idx = normPath.lastIndexOf('/')
+        return when {
+            idx < 0 -> ""
+            idx == 0 -> "/"
+            else -> normPath.substring(0, idx)
+        }
+    }
+
+    private fun executeTransfer(
+        srcRoot: PaneRoot,
+        dstRoot: PaneRoot,
+        dstPath: String,
+        isMove: Boolean,
+        items: List<FileItem>,
+        clearClipboardOnDone: Boolean,
+        clearSelectionPaneIdx: Int? = null
+    ) {
+        if (dstRoot is PaneRoot.Link && dstPath.isBlank()) {
+            showToast("目标窗口尚未进入具体目录")
+            return
+        }
+        if (dstRoot is PaneRoot.Smb && dstRoot.share.isNullOrBlank() && (dstPath.isBlank() || dstPath == "/")) {
+            showToast("目标窗口尚未进入具体共享目录")
+            return
+        }
+
+        val dstNorm = normalizeComparePath(dstPath)
+        if (srcRoot == dstRoot) {
+            for (item in items) {
+                val itemNorm = normalizeComparePath(item.path)
+                if (item.isDirectory && (dstNorm == itemNorm || dstNorm.startsWith("$itemNorm/"))) {
+                    showToast("不能将文件夹${if (isMove) "移动" else "复制"}到其自身目录内")
+                    return
+                }
+            }
+            if (isMove && items.all { parentComparePath(normalizeComparePath(it.path)) == dstNorm }) {
+                showToast("已在目标目录中，无需移动")
+                return
+            }
+        }
+
         transferJob?.cancel()
         transferJob = viewModelScope.launch {
-            val totalBytes = clip.items.sumOf { it.size }
+            val totalBytes = items.sumOf { it.size }
             var doneBytes = 0L
             val startTime = System.currentTimeMillis()
             val updateProgress: (String, Int, Long) -> Unit = { name, doneCnt, delta ->
@@ -662,34 +740,37 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
                 val elapsed = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.1)
                 _transfer.value = TransferProgress(
                     active = true,
-                    title = if (clip.isCut) "正在移动" else "正在复制",
+                    title = if (isMove) "正在移动" else "正在复制",
                     currentFile = name,
                     doneBytes = doneBytes,
                     totalBytes = totalBytes,
                     speedBytesPerSec = (doneBytes / elapsed).toLong(),
                     doneCount = doneCnt,
-                    totalCount = clip.items.size
+                    totalCount = items.size
                 )
             }
             try {
-                val srcFs = fsFor(clip.sourceRoot)
-                val dstFs = fsFor(dstTab.root)
-                clip.items.forEachIndexed { idx, item ->
+                val srcFs = fsFor(srcRoot)
+                val dstFs = fsFor(dstRoot)
+                items.forEachIndexed { idx, item ->
                     updateProgress(item.name, idx, 0)
-                    if (clip.sourceRoot == dstTab.root) {
-                        if (clip.isCut) srcFs.move(item.path, dstTab.path) { d -> updateProgress(item.name, idx, d) }
-                        else srcFs.copy(item.path, dstTab.path) { d -> updateProgress(item.name, idx, d) }
+                    if (srcRoot == dstRoot) {
+                        if (isMove) srcFs.move(item.path, dstPath) { d -> updateProgress(item.name, idx, d) }
+                        else srcFs.copy(item.path, dstPath) { d -> updateProgress(item.name, idx, d) }
                     } else {
-                        transferCrossRoot(clip.sourceRoot, srcFs, item, dstTab.root, dstFs, dstTab.path) { d ->
+                        transferCrossRoot(srcRoot, srcFs, item, dstRoot, dstFs, dstPath) { d ->
                             updateProgress(item.name, idx, d)
                         }
-                        if (clip.isCut) srcFs.delete(item.path)
+                        if (isMove) srcFs.delete(item.path)
                     }
                 }
-                if (clip.isCut) _clipboard.value = null
-                showToast("传输完成")
+                if (clearClipboardOnDone) _clipboard.value = null
+                if (clearSelectionPaneIdx != null) clearSelection(clearSelectionPaneIdx)
+                showToast(if (isMove) "移动完成" else "复制完成")
                 reloadPane(0)
                 reloadPane(1)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 showToast("传输失败：${e.message}")
             } finally {

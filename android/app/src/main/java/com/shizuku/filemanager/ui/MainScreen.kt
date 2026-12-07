@@ -28,16 +28,21 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -414,8 +419,16 @@ fun MainScreen(vm: FileManagerViewModel) {
                                 vm.updateSettings { it.copy(viewMode = nextView) }
                             }) {
                                 Icon(
-                                    if (settings.viewMode == ViewMode.LIST) Icons.Rounded.GridView else Icons.Rounded.ViewAgenda,
-                                    "切换视图"
+                                    imageVector = if (settings.viewMode == ViewMode.LIST) {
+                                        Icons.AutoMirrored.Rounded.ViewList
+                                    } else {
+                                        Icons.Rounded.GridView
+                                    },
+                                    contentDescription = if (settings.viewMode == ViewMode.LIST) {
+                                        "列表视图（点击切换网格）"
+                                    } else {
+                                        "网格视图（点击切换列表）"
+                                    }
                                 )
                             }
                             IconButton(onClick = {
@@ -427,12 +440,21 @@ fun MainScreen(vm: FileManagerViewModel) {
                                 vm.updateSettings { it.copy(layoutMode = next) }
                             }) {
                                 Icon(
-                                    when (settings.layoutMode) {
+                                    imageVector = when (settings.layoutMode) {
                                         LayoutMode.SINGLE -> Icons.Rounded.CropSquare
-                                        LayoutMode.DUAL_HORIZONTAL -> Icons.Rounded.ViewColumn
+                                        LayoutMode.DUAL_HORIZONTAL -> Icons.Rounded.Splitscreen
                                         LayoutMode.DUAL_VERTICAL -> Icons.Rounded.Splitscreen
                                     },
-                                    "切换单/双窗格"
+                                    contentDescription = when (settings.layoutMode) {
+                                        LayoutMode.SINGLE -> "单窗格（点击切换左右双窗格）"
+                                        LayoutMode.DUAL_HORIZONTAL -> "左右双窗格（点击切换上下双窗格）"
+                                        LayoutMode.DUAL_VERTICAL -> "上下双窗格（点击切换单窗格）"
+                                    },
+                                    modifier = if (settings.layoutMode == LayoutMode.DUAL_HORIZONTAL) {
+                                        Modifier.rotate(90f)
+                                    } else {
+                                        Modifier
+                                    }
                                 )
                             }
                             Box {
@@ -499,7 +521,11 @@ fun MainScreen(vm: FileManagerViewModel) {
                         .navigationBarsPadding()
                 ) {
                     TransferProgressCard(vm)
-                    ClipboardActionBanner(vm, activePaneIdx)
+                    ClipboardActionBanner(
+                        vm = vm,
+                        activePaneIdx = activePaneIdx,
+                        targetTitle = if (settings.layoutMode != LayoutMode.SINGLE) activeTab.title else null
+                    )
                     MiniAudioPlayerBar()
                 }
             }
@@ -597,13 +623,19 @@ fun MainScreen(vm: FileManagerViewModel) {
     }
     actionTarget?.let { (pIdx, item) ->
         val tab = panes[pIdx].activeTab
+        val isDual = settings.layoutMode != LayoutMode.SINGLE
+        val otherTab = if (isDual) panes.getOrNull(if (pIdx == 0) 1 else 0)?.activeTab else null
         FileActionBottomSheet(
             item = item,
             isLocal = tab.root == PaneRoot.Local,
+            isDualPane = isDual,
+            otherPaneTitle = otherTab?.title,
             onDismiss = { actionTarget = null },
             onOpenWith = { vm.openWithSystem(item, tab.root) },
             onCopy = { vm.copyOrCut(pIdx, false, listOf(item)) },
             onCut = { vm.copyOrCut(pIdx, true, listOf(item)) },
+            onCopyToOtherPane = { vm.transferToOtherPane(pIdx, false, listOf(item)) },
+            onMoveToOtherPane = { vm.transferToOtherPane(pIdx, true, listOf(item)) },
             onRename = { renameTarget = pIdx to item },
             onDelete = { vm.deleteItems(pIdx, listOf(item)) },
             onProps = { propsTarget = item },
@@ -772,7 +804,11 @@ private fun TransferProgressCard(vm: FileManagerViewModel) {
 
 /** 独立收集剪贴板状态的 MD3 粘贴悬浮条 */
 @Composable
-private fun ClipboardActionBanner(vm: FileManagerViewModel, activePaneIdx: Int) {
+private fun ClipboardActionBanner(
+    vm: FileManagerViewModel,
+    activePaneIdx: Int,
+    targetTitle: String? = null
+) {
     val clipboard by vm.clipboard.collectAsState()
     val clip = clipboard ?: return
 
@@ -795,17 +831,40 @@ private fun ClipboardActionBanner(vm: FileManagerViewModel, activePaneIdx: Int) 
                 modifier = Modifier.size(18.dp)
             )
             Spacer(Modifier.width(10.dp))
-            Text(
-                "已${if (clip.isCut) "剪切" else "复制"} ${clip.items.size} 项",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                modifier = Modifier.weight(1f)
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "已${if (clip.isCut) "剪切" else "复制"} ${clip.items.size} 项",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!targetTitle.isNullOrBlank()) {
+                    Text(
+                        "目标窗口：$targetTitle",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
             Button(
                 onClick = { vm.pasteInto(activePaneIdx) },
                 contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
             ) {
                 Text("粘贴到此处")
+            }
+            IconButton(
+                onClick = { vm.clearClipboard() },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.Close,
+                    contentDescription = "取消剪贴板",
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.size(16.dp)
+                )
             }
         }
     }
@@ -830,12 +889,29 @@ private fun PaneView(
     }
     val inSelectionMode = tab.selectedPaths.isNotEmpty()
     var showSortMenu by remember { mutableStateOf(false) }
+    val latestIsActive by rememberUpdatedState(isActive)
 
+    // 在 Initial 阶段非消费式监听任意点击/按压/滑动/滚轮，确保触碰或滑动任一窗口即立刻聚焦
     Column(
         modifier = modifier
+            .pointerInput(paneIdx) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (
+                            !latestIsActive &&
+                            (event.type == PointerEventType.Press ||
+                                event.type == PointerEventType.Move ||
+                                event.type == PointerEventType.Scroll)
+                        ) {
+                            vm.setActivePane(paneIdx)
+                        }
+                    }
+                }
+            }
             .then(
                 if (showActiveOutline && isActive) {
-                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                    Modifier.border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.72f))
                 } else Modifier
             )
     ) {
@@ -845,7 +921,10 @@ private fun PaneView(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                .background(
+                    if (showActiveOutline && isActive) MaterialTheme.colorScheme.surfaceContainerHigh
+                    else MaterialTheme.colorScheme.surfaceContainerLow
+                )
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1156,6 +1235,11 @@ private fun PaneView(
                 viewMode == ViewMode.LIST -> {
                     val listState = rememberLazyListState()
                     val isScrollingProvider = remember(listState) { { listState.isScrollInProgress } }
+                    LaunchedEffect(listState.isScrollInProgress) {
+                        if (listState.isScrollInProgress && !latestIsActive) {
+                            vm.setActivePane(paneIdx)
+                        }
+                    }
                     LazyColumn(
                         state = listState,
                         contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 88.dp),
@@ -1193,6 +1277,11 @@ private fun PaneView(
                 else -> {
                     val gridState = rememberLazyGridState()
                     val isScrollingProvider = remember(gridState) { { gridState.isScrollInProgress } }
+                    LaunchedEffect(gridState.isScrollInProgress) {
+                        if (gridState.isScrollInProgress && !latestIsActive) {
+                            vm.setActivePane(paneIdx)
+                        }
+                    }
                     LazyVerticalGrid(
                         state = gridState,
                         columns = GridCells.Adaptive(108.dp),

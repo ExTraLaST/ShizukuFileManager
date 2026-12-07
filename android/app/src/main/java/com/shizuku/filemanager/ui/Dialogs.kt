@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.DriveFileMove
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.*
@@ -67,10 +68,14 @@ fun formatTime(ms: Long): String {
 fun FileActionBottomSheet(
     item: FileItem,
     isLocal: Boolean,
+    isDualPane: Boolean = false,
+    otherPaneTitle: String? = null,
     onDismiss: () -> Unit,
     onOpenWith: () -> Unit,
     onCopy: () -> Unit,
     onCut: () -> Unit,
+    onCopyToOtherPane: () -> Unit = {},
+    onMoveToOtherPane: () -> Unit = {},
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onProps: () -> Unit,
@@ -88,6 +93,7 @@ fun FileActionBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .padding(bottom = 16.dp)
         ) {
@@ -150,6 +156,21 @@ fun FileActionBottomSheet(
                 label = "剪切",
                 onClick = { onCut(); onDismiss() }
             )
+            if (isDualPane) {
+                val dstHint = otherPaneTitle?.takeIf { it.isNotBlank() }?.let { "目标：$it" }
+                SheetActionRow(
+                    icon = Icons.Rounded.FileCopy,
+                    label = "复制到另一个窗口",
+                    subtitle = dstHint,
+                    onClick = { onCopyToOtherPane(); onDismiss() }
+                )
+                SheetActionRow(
+                    icon = Icons.AutoMirrored.Rounded.DriveFileMove,
+                    label = "移动到另一个窗口",
+                    subtitle = dstHint,
+                    onClick = { onMoveToOtherPane(); onDismiss() }
+                )
+            }
             SheetActionRow(
                 icon = Icons.Rounded.DriveFileRenameOutline,
                 label = "重命名",
@@ -199,6 +220,7 @@ fun FileActionBottomSheet(
 private fun SheetActionRow(
     icon: ImageVector,
     label: String,
+    subtitle: String? = null,
     tint: Color = MaterialTheme.colorScheme.onSurface,
     onClick: () -> Unit
 ) {
@@ -217,7 +239,18 @@ private fun SheetActionRow(
     ) {
         Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(22.dp))
         Spacer(Modifier.width(16.dp))
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = tint)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge, color = tint)
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 
