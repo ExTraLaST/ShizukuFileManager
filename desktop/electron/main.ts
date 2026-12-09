@@ -78,7 +78,37 @@ const windowWatchKeys = new Map<number, Set<string>>();
 const pendingWindowTabs = new Map<number, unknown>();
 const recentlyTransferredTabs = new Set<string>();
 
-function getSenderWindow(e: Electron.IpcMainInvokeEvent): BrowserWindow | null {
+interface PersistedWindowBounds {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  maximized?: boolean;
+}
+
+interface PersistedWindowSession {
+  bounds?: PersistedWindowBounds;
+  layoutMode?: '1' | '2h' | '2v' | '4';
+  activePaneId?: string;
+  panes?: Array<{
+    id: string;
+    activeTabId: string;
+    tabs: Array<Record<string, unknown>>;
+  }>;
+}
+
+interface SessionFile {
+  version: 1;
+  windows: PersistedWindowSession[];
+}
+
+const pendingWindowSessions = new Map<number, PersistedWindowSession>();
+const windowSessions = new Map<number, PersistedWindowSession>();
+const recentlyClosedSessions: Array<{ snap: PersistedWindowSession; closedAt: number }> = [];
+let isAppQuitting = false;
+let sessionSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getSenderWindow(e: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): BrowserWindow | null {
   return BrowserWindow.fromWebContents(e.sender);
 }
 
@@ -98,6 +128,120 @@ function sendToWindowByWcId(wcId: number, channel: string, payload: unknown): vo
 }
 
 const settingsPath = () => path.join(app.getPath('userData'), 'settings.json');
+const sessionPath = () => path.join(app.getPath('userData'), 'session.json');
+
+function loadSession(): SessionFile {
+  try {
+    const raw = JSON.parse(fs.readFileSync(sessionPath(), 'utf8')) as Partial<SessionFile>;
+    if (raw && Array.isArray(raw.windows)) {
+      return { version: 1, windows: raw.windows.slice(0, 12) };
+    }
+  } catch {}
+  return { version: 1, windows: [] };
+}
+
+function writeSessionFile(list: PersistedWindowSession[]): void {
+  const valid = list.filter((w) => w && (Array.isArray(w.panes) || w.bounds));
+  if (valid.length === 0) return;
+  try {
+    const target = sessionPath();
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    const tmp = `${target}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ version: 1, windows: valid.slice(0, 12) }, null, 2), 'utf8');
+    fs.renameSync(tmp, target);
+  } catch {
+    try {
+      fs.writeFileSync(
+        sessionPath(),
+        JSON.stringify({ version: 1, windows: valid.slice(0, 12) }, null, 2),
+        'utf8',
+      );
+    } catch {}
+  }
+}
+
+function captureWindowBounds(win: BrowserWindow, prev?: PersistedWindowBounds): PersistedWindowBounds {
+  if (win.isDestroyed()) return prev || { width: 1360, height: 860 };
+  try {
+    const maximized = win.isMaximized();
+    const b = win.getNormalBounds();
+    return {
+      x: b.x,
+      y: b.y,
+      width: Math.max(920, b.width),
+      height: Math.max(600, b.height),
+      maximized,
+    };
+  } catch {
+    return prev || { width: 1360, height: 860 };
+  }
+}
+
+function sanitizeWindowBounds(b?: PersistedWindowBounds): PersistedWindowBounds {
+  const primary = screen.getPrimaryDisplay().workArea;
+  const defW = Math.min(1360, primary.width);
+  const defH = Math.min(860, primary.height);
+  if (!b || !Number.isFinite(b.width) || !Number.isFinite(b.height)) {
+    return { width: defW, height: defH, maximized: false };
+  }
+  const width = Math.max(920, Math.min(Math.round(b.width), primary.width * 2));
+  const height = Math.max(600, Math.min(Math.round(b.height), primary.height * 2));
+  const maximized = Boolean(b.maximized);
+  if (!Number.isFinite(b.x) || !Number.isFinite(b.y)) {
+    return { width: Math.min(width, primary.width), height: Math.min(height, primary.height), maximized };
+  }
+  const rx = Math.round(b.x as number);
+  const ry = Math.round(b.y as number);
+  const displays = screen.getAllDisplays();
+  const visible = displays.some((d) => {
+    const wa = d.workArea;
+    const overlapX = Math.min(rx + width, wa.x + wa.width) - Math.max(rx, wa.x);
+    const overlapY = Math.min(ry + height, wa.y + wa.height) - Math.max(ry, wa.y);
+    return overlapX >= 120 && overlapY >= 60;
+  });
+  if (!visible) {
+    return { width: Math.min(width, primary.width), height: Math.min(height, primary.height), maximized };
+  }
+  return { x: rx, y: ry, width, height, maximized };
+}
+
+function persistOpenSessions(): void {
+  if (sessionSaveTimer) {
+    clearTimeout(sessionSaveTimer);
+    sessionSaveTimer = null;
+  }
+  const list = Array.from(windowSessions.values());
+  if (list.length > 0) writeSessionFile(list);
+}
+
+function schedulePersistOpenSessions(): void {
+  if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
+  sessionSaveTimer = setTimeout(() => {
+    sessionSaveTimer = null;
+    const list = Array.from(windowSessions.values());
+    if (list.length > 0) writeSessionFile(list);
+  }, 250);
+}
+
+function updateWindowSessionFromRenderer(
+  win: BrowserWindow,
+  state: unknown,
+  immediate = false,
+): void {
+  if (!state || typeof state !== 'object') return;
+  const s = state as PersistedWindowSession;
+  const prev = windowSessions.get(win.id);
+  const next: PersistedWindowSession = {
+    bounds: captureWindowBounds(win, prev?.bounds),
+    layoutMode:
+      s.layoutMode && ['1', '2h', '2v', '4'].includes(s.layoutMode) ? s.layoutMode : prev?.layoutMode,
+    activePaneId: typeof s.activePaneId === 'string' ? s.activePaneId : prev?.activePaneId,
+    panes: Array.isArray(s.panes) ? s.panes : prev?.panes,
+  };
+  windowSessions.set(win.id, next);
+  if (immediate) persistOpenSessions();
+  else schedulePersistOpenSessions();
+}
 
 interface AppSettings {
   deviceId?: string;
@@ -807,6 +951,29 @@ function registerIpc() {
     const tab = pendingWindowTabs.get(win.id) ?? null;
     pendingWindowTabs.delete(win.id);
     return tab;
+  });
+
+  ipcMain.handle('win:consumeInitSession', (e) => {
+    const win = getSenderWindow(e);
+    if (!win) return null;
+    const session = pendingWindowSessions.get(win.id) ?? null;
+    pendingWindowSessions.delete(win.id);
+    return session;
+  });
+
+  ipcMain.handle('win:saveSession', (e, state: unknown) => {
+    const win = getSenderWindow(e);
+    if (!win || win.isDestroyed()) return false;
+    updateWindowSessionFromRenderer(win, state, false);
+    return true;
+  });
+
+  ipcMain.on('win:saveSessionSync', (e, state: unknown) => {
+    const win = getSenderWindow(e);
+    if (win && !win.isDestroyed()) {
+      updateWindowSessionFromRenderer(win, state, true);
+    }
+    e.returnValue = true;
   });
 
   ipcMain.handle(
@@ -1806,11 +1973,15 @@ function registerIpc() {
 
 interface CreateWindowOptions {
   initialTab?: unknown;
+  initialSession?: PersistedWindowSession;
   x?: number;
   y?: number;
   width?: number;
   height?: number;
+  maximized?: boolean;
 }
+
+const closingWindowBounds = new Map<number, PersistedWindowBounds>();
 
 function getWindowIcon(): Electron.NativeImage | undefined {
   for (const name of ['icon.ico', 'icon.png']) {
@@ -1849,6 +2020,9 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
   if (winIcon) {
     win.setIcon(winIcon);
   }
+  if (opts?.maximized) {
+    win.maximize();
+  }
 
   const winId = win.id;
   const wcId = win.webContents.id;
@@ -1856,20 +2030,78 @@ function createWindow(opts?: CreateWindowOptions): BrowserWindow {
   if (opts?.initialTab) {
     pendingWindowTabs.set(winId, opts.initialTab);
   }
+  if (opts?.initialSession) {
+    pendingWindowSessions.set(winId, opts.initialSession);
+    windowSessions.set(winId, {
+      ...opts.initialSession,
+      bounds: captureWindowBounds(win, opts.initialSession.bounds),
+    });
+  } else {
+    windowSessions.set(winId, {
+      bounds: captureWindowBounds(win),
+    });
+  }
 
+  const syncBounds = () => {
+    if (win.isDestroyed()) return;
+    const cur = windowSessions.get(winId) || {};
+    windowSessions.set(winId, {
+      ...cur,
+      bounds: captureWindowBounds(win, cur.bounds),
+    });
+    schedulePersistOpenSessions();
+  };
+
+  win.on('move', syncBounds);
+  win.on('resize', syncBounds);
   win.on('maximize', () => {
+    syncBounds();
     if (!win.isDestroyed()) win.webContents.send('win:maximize-changed', true);
   });
   win.on('unmaximize', () => {
+    syncBounds();
     if (!win.isDestroyed()) win.webContents.send('win:maximize-changed', false);
+  });
+  win.on('close', () => {
+    const cur = windowSessions.get(winId);
+    closingWindowBounds.set(winId, captureWindowBounds(win, cur?.bounds));
   });
   win.on('closed', () => {
     windows.delete(winId);
     pendingWindowTabs.delete(winId);
+    pendingWindowSessions.delete(winId);
     const keys = windowWatchKeys.get(wcId);
     if (keys) {
       for (const k of keys) folderWatcher.clear(k);
       windowWatchKeys.delete(wcId);
+    }
+
+    const existing = windowSessions.get(winId) || {};
+    const finalBounds = closingWindowBounds.get(winId) || existing.bounds;
+    closingWindowBounds.delete(winId);
+    const finalSnap: PersistedWindowSession = { ...existing, bounds: finalBounds };
+
+    if (isAppQuitting) {
+      windowSessions.set(winId, finalSnap);
+      persistOpenSessions();
+      return;
+    }
+
+    windowSessions.delete(winId);
+    const now = Date.now();
+    for (let i = recentlyClosedSessions.length - 1; i >= 0; i--) {
+      if (now - recentlyClosedSessions[i].closedAt > 1500) {
+        recentlyClosedSessions.splice(i, 1);
+      }
+    }
+
+    if (windowSessions.size > 0) {
+      recentlyClosedSessions.push({ snap: finalSnap, closedAt: now });
+      persistOpenSessions();
+    } else {
+      const batch = [...recentlyClosedSessions.map((r) => r.snap), finalSnap];
+      recentlyClosedSessions.length = 0;
+      writeSessionFile(batch);
     }
   });
 
@@ -1905,7 +2137,24 @@ app.whenReady().then(async () => {
   registerIpc();
   // 预热本地流代理，支持从互联设备标签页直接拖出文件到系统桌面 / 资源管理器
   mediaProxy.ensureStarted().catch(() => {});
-  createWindow();
+
+  // 恢复上次关闭前打开的所有窗口、窗格与标签页
+  const savedSession = loadSession();
+  if (savedSession.windows.length > 0) {
+    for (const winSession of savedSession.windows) {
+      const safe = sanitizeWindowBounds(winSession.bounds);
+      createWindow({
+        initialSession: winSession,
+        x: safe.x,
+        y: safe.y,
+        width: safe.width,
+        height: safe.height,
+        maximized: safe.maximized,
+      });
+    }
+  } else {
+    createWindow();
+  }
 
   try {
     getMessageStore().prune(normalizeRetention(s.messageRetention));
@@ -1920,6 +2169,17 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', async () => {
+  isAppQuitting = true;
+  for (const [id, win] of windows.entries()) {
+    if (!win.isDestroyed()) {
+      const cur = windowSessions.get(id) || {};
+      windowSessions.set(id, {
+        ...cur,
+        bounds: captureWindowBounds(win, cur.bounds),
+      });
+    }
+  }
+  persistOpenSessions();
   folderWatcher.clearAll();
   await mediaProxy.stop();
   if (linkServer) {

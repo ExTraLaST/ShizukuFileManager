@@ -113,6 +113,18 @@ export interface PaneTab {
   searchMode: boolean;
 }
 
+export interface PaneSessionModel {
+  id: string;
+  tabs: PaneTab[];
+  activeTabId: string;
+}
+
+export interface WindowSessionState {
+  layoutMode: LayoutMode;
+  activePaneId: string;
+  panes: PaneSessionModel[];
+}
+
 export interface ClipboardState {
   mode: 'copy' | 'cut';
   srcKind: 'local' | 'remote';
@@ -303,6 +315,9 @@ export interface DesktopApi {
   winClose(): Promise<void>;
   winIsMaximized(): Promise<boolean>;
   winConsumeInitTab(): Promise<PaneTab | null>;
+  winConsumeInitSession(): Promise<WindowSessionState | null>;
+  winSaveSession(state: WindowSessionState): Promise<boolean>;
+  winSaveSessionSync(state: WindowSessionState): void;
   winCompleteTabTransfer(req: {
     sourceWindowId: number;
     sourcePaneId: string;

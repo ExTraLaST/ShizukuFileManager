@@ -191,6 +191,13 @@ export const desktopApi = {
   winClose: () => ipcRenderer.invoke('win:close'),
   winIsMaximized: () => ipcRenderer.invoke('win:isMaximized'),
   winConsumeInitTab: () => ipcRenderer.invoke('win:consumeInitTab'),
+  winConsumeInitSession: () => ipcRenderer.invoke('win:consumeInitSession'),
+  winSaveSession: (state: unknown) => ipcRenderer.invoke('win:saveSession', state),
+  winSaveSessionSync: (state: unknown) => {
+    try {
+      ipcRenderer.sendSync('win:saveSessionSync', state);
+    } catch {}
+  },
   winCompleteTabTransfer: (req: {
     sourceWindowId: number;
     sourcePaneId: string;

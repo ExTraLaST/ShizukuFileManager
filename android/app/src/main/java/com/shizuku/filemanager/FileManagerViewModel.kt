@@ -58,15 +58,18 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     private val _linkDevices = MutableStateFlow(repo.loadLinkDevices())
     val linkDevices: StateFlow<List<LinkServerConfig>> = _linkDevices.asStateFlow()
 
-    private val _panes = MutableStateFlow(
-        listOf(
-            PaneState(id = "pane-0", tabs = listOf(TabState(title = "内部存储", path = internalStorageRoot))),
-            PaneState(id = "pane-1", tabs = listOf(TabState(title = "Download", path = "$internalStorageRoot/Download")))
-        )
+    private val initialSession = repo.loadSessionState(
+        internalStorageRoot = internalStorageRoot,
+        smbServers = _smbServers.value,
+        linkDevices = _linkDevices.value
     )
+
+    private val _panes = MutableStateFlow(initialSession.first)
     val panes: StateFlow<List<PaneState>> = _panes.asStateFlow()
 
-    private val _activePaneIndex = MutableStateFlow(0)
+    private val _activePaneIndex = MutableStateFlow(
+        if (_settings.value.layoutMode == LayoutMode.SINGLE) 0 else initialSession.second
+    )
     val activePaneIndex: StateFlow<Int> = _activePaneIndex.asStateFlow()
 
     private val _clipboard = MutableStateFlow<ClipboardData?>(null)
@@ -118,8 +121,13 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    private fun persistSession() {
+        repo.saveSessionState(_panes.value, _activePaneIndex.value)
+    }
+
     override fun onCleared() {
         super.onCleared()
+        persistSession()
         stopAllWatchers()
         pollJob?.cancel()
         ShizukuBridge.removePermissionListener(shizukuPermissionListener)
@@ -133,6 +141,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
             startForegroundPolling()
             reloadVisiblePanes(silent = true)
         } else {
+            persistSession()
             pollJob?.cancel()
             pollJob = null
             stopAllWatchers()
@@ -264,6 +273,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         }
         if (panesToReload.isNotEmpty()) {
             _panes.value = updated
+            persistSession()
             panesToReload.forEach { reloadPane(it) }
         }
     }
@@ -277,7 +287,11 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun setActivePane(index: Int) {
-        _activePaneIndex.value = index.coerceIn(0, 1)
+        val next = index.coerceIn(0, 1)
+        if (_activePaneIndex.value != next) {
+            _activePaneIndex.value = next
+            persistSession()
+        }
     }
 
     /** 交换左右/上下双窗格 */
@@ -285,6 +299,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         val cur = _panes.value
         if (cur.size >= 2) {
             _panes.value = listOf(cur[1].copy(id = "pane-0"), cur[0].copy(id = "pane-1"))
+            persistSession()
             syncAllWatchers()
         }
     }
@@ -297,6 +312,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         repo.saveSettings(next)
         if (next.layoutMode == LayoutMode.SINGLE) {
             _activePaneIndex.value = 0
+            persistSession()
         }
         if (next.workMode == WorkMode.NORMAL) {
             _hasPrivilegedAccess.value = false
@@ -321,11 +337,13 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
             val newTab = TabState(title = "内部存储", path = internalStorageRoot)
             p.copy(tabs = p.tabs + newTab, activeTabIndex = p.tabs.size)
         }
+        persistSession()
         reloadPane(paneIdx)
     }
 
     fun selectTab(paneIdx: Int, tabIdx: Int) {
         updatePane(paneIdx) { p -> p.copy(activeTabIndex = tabIdx.coerceIn(0, p.tabs.lastIndex)) }
+        persistSession()
         reloadPane(paneIdx)
     }
 
@@ -337,6 +355,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
                 p.copy(tabs = next, activeTabIndex = p.activeTabIndex.coerceAtMost(next.lastIndex))
             }
         }
+        persistSession()
         reloadPane(paneIdx)
     }
 
@@ -370,6 +389,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
                 searchQuery = ""
             )
         }
+        persistSession()
         reloadPane(paneIdx)
     }
 
@@ -507,6 +527,7 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         updateActiveTab(paneIdx) { t ->
             t.copy(sortField = field, sortOrder = order, items = sortItems(t.items, field, order))
         }
+        persistSession()
     }
 
     fun setFilter(paneIdx: Int, text: String) {

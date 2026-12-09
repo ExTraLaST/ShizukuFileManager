@@ -23,8 +23,13 @@ import type {
   FileItem,
   LayoutMode,
   LinkDevice,
+  PaneSessionModel,
   PaneTab,
+  SortField,
+  SortOrder,
   TransferProgressEvent,
+  ViewMode,
+  WindowSessionState,
 } from './types';
 import { Sidebar } from './components/Sidebar';
 import { FilePane } from './components/FilePane';
@@ -54,17 +59,123 @@ function createInitialTab(): PaneTab {
   };
 }
 
-interface PaneModel {
-  id: string;
-  tabs: PaneTab[];
-  activeTabId: string;
-}
+type PaneModel = PaneSessionModel;
+
+const PANE_IDS = ['pane-1', 'pane-2', 'pane-3', 'pane-4'] as const;
+const VALID_VIEW_MODES: ViewMode[] = ['details', 'list', 'icons'];
+const VALID_SORT_FIELDS: SortField[] = ['name', 'mtime', 'type', 'size'];
+const VALID_SORT_ORDERS: SortOrder[] = ['asc', 'desc'];
 
 function createInitialPanes(): PaneModel[] {
-  return ['pane-1', 'pane-2', 'pane-3', 'pane-4'].map((id) => {
+  return PANE_IDS.map((id) => {
     const t = createInitialTab();
     return { id, tabs: [t], activeTabId: t.id };
   });
+}
+
+function hydrateTabFromSession(
+  raw: Partial<PaneTab> | null | undefined,
+  validDeviceIds: Set<string>,
+): PaneTab | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const kind: PaneTab['kind'] = raw.kind === 'local' || raw.kind === 'remote' ? raw.kind : 'thispc';
+  if (kind === 'remote') {
+    if (!raw.deviceId || !validDeviceIds.has(raw.deviceId)) return null;
+  }
+  const path = typeof raw.path === 'string' ? raw.path : '';
+  if (kind === 'local' && !path) return null;
+
+  const fallbackEntry: PaneTab['history'][number] = {
+    kind,
+    path,
+    deviceId: kind === 'remote' ? raw.deviceId : undefined,
+  };
+  const rawHistory = Array.isArray(raw.history)
+    ? raw.history.filter(
+        (h) =>
+          h &&
+          (h.kind === 'thispc' ||
+            (h.kind === 'local' && typeof h.path === 'string' && h.path.length > 0) ||
+            (h.kind === 'remote' && typeof h.deviceId === 'string' && validDeviceIds.has(h.deviceId))),
+      )
+    : [];
+  const history = rawHistory.length > 0 ? rawHistory.slice(-25) : [fallbackEntry];
+  const rawIdx = typeof raw.historyIndex === 'number' ? raw.historyIndex : history.length - 1;
+  const historyIndex = Math.max(0, Math.min(rawIdx, history.length - 1));
+
+  return {
+    id: typeof raw.id === 'string' && raw.id ? raw.id : `tab-${Math.random().toString(36).slice(2, 9)}`,
+    title:
+      typeof raw.title === 'string' && raw.title
+        ? raw.title
+        : kind === 'thispc'
+          ? '此电脑'
+          : baseName(path) || '根目录',
+    kind,
+    path,
+    deviceId: kind === 'remote' ? raw.deviceId : undefined,
+    history,
+    historyIndex,
+    viewMode: VALID_VIEW_MODES.includes(raw.viewMode as ViewMode) ? (raw.viewMode as ViewMode) : 'details',
+    sortField: VALID_SORT_FIELDS.includes(raw.sortField as SortField)
+      ? (raw.sortField as SortField)
+      : 'name',
+    sortOrder: VALID_SORT_ORDERS.includes(raw.sortOrder as SortOrder)
+      ? (raw.sortOrder as SortOrder)
+      : 'asc',
+    filterText: '',
+    searchQuery: '',
+    searchMode: false,
+  };
+}
+
+function hydratePanesFromSession(
+  rawPanes: PaneSessionModel[] | undefined,
+  validDeviceIds: Set<string>,
+): PaneModel[] {
+  const byId = new Map<string, PaneSessionModel>();
+  if (Array.isArray(rawPanes)) {
+    for (const p of rawPanes) {
+      if (p && typeof p.id === 'string') byId.set(p.id, p);
+    }
+  }
+  return PANE_IDS.map((id, idx) => {
+    const src = byId.get(id) || (Array.isArray(rawPanes) ? rawPanes[idx] : undefined);
+    const tabs = Array.isArray(src?.tabs)
+      ? src.tabs
+          .map((t) => hydrateTabFromSession(t, validDeviceIds))
+          .filter((t): t is PaneTab => t !== null)
+      : [];
+    const finalTabs = tabs.length > 0 ? tabs : [createInitialTab()];
+    const activeTabId =
+      src?.activeTabId && finalTabs.some((t) => t.id === src.activeTabId)
+        ? src.activeTabId
+        : finalTabs[0].id;
+    return { id, tabs: finalTabs, activeTabId };
+  });
+}
+
+function sanitizePanesForSave(panes: PaneModel[]): PaneSessionModel[] {
+  return panes.map((p) => ({
+    id: p.id,
+    activeTabId: p.activeTabId,
+    tabs: p.tabs.map((t) => {
+      const sliceStart = Math.max(0, t.history.length - 25);
+      const trimmedHistory = t.history.slice(sliceStart);
+      const nextIdx = Math.max(
+        0,
+        Math.min(t.historyIndex - sliceStart, Math.max(0, trimmedHistory.length - 1)),
+      );
+      return {
+        ...t,
+        history: trimmedHistory,
+        historyIndex: nextIdx,
+        filterText: '',
+        searchQuery: '',
+        searchMode: false,
+      };
+    }),
+  }));
 }
 
 export const App: React.FC = () => {
@@ -74,6 +185,7 @@ export const App: React.FC = () => {
   const [layoutMode, setLayoutMode] = useState<LayoutMode>('2h');
   const [panes, setPanes] = useState<PaneModel[]>(createInitialPanes);
   const [activePaneId, setActivePaneId] = useState('pane-1');
+  const [sessionReady, setSessionReady] = useState(false);
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [specialPaths, setSpecialPaths] = useState<Record<string, string>>({});
   const [serverStatus, setServerStatus] = useState({ running: false, port: 0, error: '' });
@@ -83,12 +195,17 @@ export const App: React.FC = () => {
 
   const layoutModeRef = useRef<LayoutMode>(layoutMode);
   const activePaneIdRef = useRef<string>(activePaneId);
+  const panesRef = useRef<PaneModel[]>(panes);
+  const sessionReadyRef = useRef(false);
   useEffect(() => {
     layoutModeRef.current = layoutMode;
   }, [layoutMode]);
   useEffect(() => {
     activePaneIdRef.current = activePaneId;
   }, [activePaneId]);
+  useEffect(() => {
+    panesRef.current = panes;
+  }, [panes]);
 
   // 弹窗与浮条状态
   const [showLinkSettings, setShowLinkSettings] = useState(false);
@@ -146,26 +263,47 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     window.api.winGetId().then(setWindowId).catch(() => {});
-    Promise.all([window.api.settingsGet(), window.api.winConsumeInitTab()]).then(
-      ([s, initTab]) => {
-        setSettings(s);
-        if (initTab) {
-          const hydrated: PaneTab = {
-            ...initTab,
-            id: `tab-${Math.random().toString(36).slice(2, 9)}`,
-          };
-          setLayoutMode('1');
-          setPanes((prev) =>
-            prev.map((p, idx) =>
-              idx === 0 ? { ...p, tabs: [hydrated], activeTabId: hydrated.id } : p,
-            ),
-          );
-          setActivePaneId('pane-1');
-        } else if (s.layoutMode) {
-          setLayoutMode(s.layoutMode);
-        }
-      },
-    );
+    Promise.all([
+      window.api.settingsGet(),
+      window.api.winConsumeInitTab(),
+      window.api.winConsumeInitSession(),
+    ]).then(([s, initTab, initSession]) => {
+      setSettings(s);
+      const validDeviceIds = new Set((s.linkDevices || []).map((d) => d.id));
+      if (initTab) {
+        const hydrated: PaneTab = {
+          ...initTab,
+          id: `tab-${Math.random().toString(36).slice(2, 9)}`,
+          filterText: '',
+          searchQuery: '',
+          searchMode: false,
+        };
+        setLayoutMode('1');
+        setPanes((prev) =>
+          prev.map((p, idx) =>
+            idx === 0 ? { ...p, tabs: [hydrated], activeTabId: hydrated.id } : p,
+          ),
+        );
+        setActivePaneId('pane-1');
+      } else if (initSession) {
+        const nextLayout: LayoutMode =
+          initSession.layoutMode && ['1', '2h', '2v', '4'].includes(initSession.layoutMode)
+            ? initSession.layoutMode
+            : s.layoutMode || '2h';
+        const restoredPanes = hydratePanesFromSession(initSession.panes, validDeviceIds);
+        setLayoutMode(nextLayout);
+        setPanes(restoredPanes);
+        setActivePaneId(
+          restoredPanes.some((p) => p.id === initSession.activePaneId)
+            ? initSession.activePaneId
+            : 'pane-1',
+        );
+      } else if (s.layoutMode) {
+        setLayoutMode(s.layoutMode);
+      }
+      sessionReadyRef.current = true;
+      setSessionReady(true);
+    });
     window.api.themeGet().then((t) => setDark(t.dark));
     window.api.special().then(setSpecialPaths);
     refreshDrives();
@@ -193,7 +331,18 @@ export const App: React.FC = () => {
       );
       setActivePaneId(targetId);
     });
+    const onBeforeUnload = () => {
+      if (!sessionReadyRef.current) return;
+      const snap: WindowSessionState = {
+        layoutMode: layoutModeRef.current,
+        activePaneId: activePaneIdRef.current,
+        panes: sanitizePanesForSave(panesRef.current),
+      };
+      window.api.winSaveSessionSync(snap);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
     return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
       offTheme();
       offTransfer();
       offMessage();
@@ -201,6 +350,21 @@ export const App: React.FC = () => {
       offTabReceived();
     };
   }, []);
+
+  // 布局、窗格、标签页变更时自动防抖同步至主进程持久化，确保下次启动完整恢复
+  useEffect(() => {
+    if (!sessionReady) return;
+    const timer = setTimeout(() => {
+      window.api
+        .winSaveSession({
+          layoutMode,
+          activePaneId,
+          panes: sanitizePanesForSave(panes),
+        })
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [sessionReady, layoutMode, activePaneId, panes]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');

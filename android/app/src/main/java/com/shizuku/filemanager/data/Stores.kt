@@ -167,6 +167,131 @@ class AppRepository(context: Context) {
         }
         prefs.edit().putString("linkDevices", arr.toString()).apply()
     }
+
+    // ---------------- 会话恢复（窗口、标签页与当前焦点） ----------------
+
+    fun loadSessionState(
+        internalStorageRoot: String,
+        smbServers: List<SmbServer>,
+        linkDevices: List<LinkServerConfig>
+    ): Pair<List<PaneState>, Int> {
+        val defaults = listOf(
+            PaneState(id = "pane-0", tabs = listOf(TabState(title = "内部存储", path = internalStorageRoot))),
+            PaneState(id = "pane-1", tabs = listOf(TabState(title = "Download", path = "$internalStorageRoot/Download")))
+        )
+        val raw = prefs.getString("sessionState", null) ?: return defaults to 0
+        return runCatching {
+            val rootObj = JSONObject(raw)
+            val panesArr = rootObj.optJSONArray("panes") ?: return defaults to 0
+            val restoredPanes = (0 until 2).map { paneIdx ->
+                val pObj = panesArr.optJSONObject(paneIdx)
+                if (pObj == null) {
+                    defaults[paneIdx]
+                } else {
+                    val tabsArr = pObj.optJSONArray("tabs")
+                    val restoredTabs = mutableListOf<TabState>()
+                    if (tabsArr != null) {
+                        for (i in 0 until tabsArr.length()) {
+                            val tObj = tabsArr.optJSONObject(i) ?: continue
+                            val rootType = tObj.optString("rootType", "local")
+                            val root: PaneRoot? = when (rootType) {
+                                "smb" -> {
+                                    val sid = tObj.optString("serverId")
+                                    val srv = smbServers.find { it.id == sid }
+                                    srv?.let {
+                                        PaneRoot.Smb(it, tObj.optString("share").ifBlank { null })
+                                    }
+                                }
+                                "link" -> {
+                                    val did = tObj.optString("serverId")
+                                    val dev = linkDevices.find { it.id == did }
+                                    dev?.let { PaneRoot.Link(it) }
+                                }
+                                else -> PaneRoot.Local
+                            }
+                            if (root == null) continue
+                            val savedPath = tObj.optString("path", "")
+                            val resolvedPath = if (root == PaneRoot.Local && savedPath.isBlank()) {
+                                internalStorageRoot
+                            } else {
+                                savedPath
+                            }
+                            val savedTitle = tObj.optString("title", "").ifBlank {
+                                when (root) {
+                                    PaneRoot.Local -> if (resolvedPath == internalStorageRoot) "内部存储" else resolvedPath.trimEnd('/').substringAfterLast('/').ifBlank { "根目录 /" }
+                                    is PaneRoot.Smb -> root.server.name
+                                    is PaneRoot.Link -> root.device.name
+                                }
+                            }
+                            val sortField = runCatching {
+                                SortField.valueOf(tObj.optString("sortField", SortField.NAME.name))
+                            }.getOrDefault(SortField.NAME)
+                            val sortOrder = runCatching {
+                                SortOrder.valueOf(tObj.optString("sortOrder", SortOrder.ASC.name))
+                            }.getOrDefault(SortOrder.ASC)
+                            restoredTabs.add(
+                                TabState(
+                                    id = tObj.optString("id").ifBlank { UUID.randomUUID().toString() },
+                                    title = savedTitle,
+                                    root = root,
+                                    path = resolvedPath,
+                                    sortField = sortField,
+                                    sortOrder = sortOrder
+                                )
+                            )
+                        }
+                    }
+                    val finalTabs = if (restoredTabs.isNotEmpty()) restoredTabs else defaults[paneIdx].tabs
+                    val activeTabIdx = pObj.optInt("activeTabIndex", 0).coerceIn(0, finalTabs.lastIndex)
+                    PaneState(
+                        id = "pane-$paneIdx",
+                        tabs = finalTabs,
+                        activeTabIndex = activeTabIdx
+                    )
+                }
+            }
+            val activePaneIdx = rootObj.optInt("activePaneIndex", 0).coerceIn(0, 1)
+            restoredPanes to activePaneIdx
+        }.getOrDefault(defaults to 0)
+    }
+
+    fun saveSessionState(panes: List<PaneState>, activePaneIndex: Int) {
+        val panesArr = JSONArray()
+        panes.take(2).forEachIndexed { idx, pane ->
+            val tabsArr = JSONArray()
+            pane.tabs.forEach { tab ->
+                tabsArr.put(JSONObject().apply {
+                    put("id", tab.id)
+                    put("title", tab.title)
+                    put("path", tab.path)
+                    put("sortField", tab.sortField.name)
+                    put("sortOrder", tab.sortOrder.name)
+                    when (val r = tab.root) {
+                        PaneRoot.Local -> put("rootType", "local")
+                        is PaneRoot.Smb -> {
+                            put("rootType", "smb")
+                            put("serverId", r.server.id)
+                            if (!r.share.isNullOrBlank()) put("share", r.share)
+                        }
+                        is PaneRoot.Link -> {
+                            put("rootType", "link")
+                            put("serverId", r.device.id)
+                        }
+                    }
+                })
+            }
+            panesArr.put(JSONObject().apply {
+                put("id", "pane-$idx")
+                put("activeTabIndex", pane.activeTabIndex.coerceIn(0, (pane.tabs.size - 1).coerceAtLeast(0)))
+                put("tabs", tabsArr)
+            })
+        }
+        val rootObj = JSONObject().apply {
+            put("activePaneIndex", activePaneIndex.coerceIn(0, 1))
+            put("panes", panesArr)
+        }
+        prefs.edit().putString("sessionState", rootObj.toString()).apply()
+    }
 }
 
 /**
