@@ -1692,20 +1692,20 @@ function registerIpc() {
         if (computed > 0) totalBytes = computed;
       }
       let doneCount = 0;
+      let finished = false;
 
       const emit = (currentFile: string, extraBytes = 0) => {
+        if (finished || e.sender.isDestroyed()) return;
         const cur = doneBytes + extraBytes;
-        if (!e.sender.isDestroyed()) {
-          e.sender.send('link:transfer-progress', {
-            id: req.id,
-            currentFile,
-            doneBytes: cur,
-            totalBytes,
-            speedBytesPerSec: tracker.sample(cur),
-            doneCount,
-            totalCount: req.sources.length,
-          });
-        }
+        e.sender.send('link:transfer-progress', {
+          id: req.id,
+          currentFile,
+          doneBytes: cur,
+          totalBytes,
+          speedBytesPerSec: tracker.sample(cur),
+          doneCount,
+          totalCount: req.sources.length,
+        });
       };
 
       try {
@@ -1725,7 +1725,7 @@ function registerIpc() {
             else await client.copy(src.path, req.destDir, ctrl.signal);
             doneBytes += src.size || 0;
             doneCount++;
-            emit(src.name);
+            if (doneCount < req.sources.length) emit(src.name);
           }
           return { ok: true };
         }
@@ -1754,7 +1754,7 @@ function registerIpc() {
             await uploadRecursive(src.path, req.destDir);
             if (req.mode === 'cut') await fsp.rm(src.path, { recursive: true, force: true });
             doneCount++;
-            emit(src.name);
+            if (doneCount < req.sources.length) emit(src.name);
           }
           return { ok: true };
         }
@@ -1787,7 +1787,7 @@ function registerIpc() {
             await downloadRecursive(src.path, src.name, src.isDirectory, req.destDir);
             if (req.mode === 'cut') await srcClient.deleteOne(src.path, ctrl.signal);
             doneCount++;
-            emit(src.name);
+            if (doneCount < req.sources.length) emit(src.name);
           }
           return { ok: true };
         }
@@ -1822,20 +1822,45 @@ function registerIpc() {
             await relayRecursive(src.path, src.name, src.isDirectory, req.destDir);
             if (req.mode === 'cut') await srcClient.deleteOne(src.path, ctrl.signal);
             doneCount++;
-            emit(src.name);
+            if (doneCount < req.sources.length) emit(src.name);
           }
           return { ok: true };
         }
 
         return { ok: false, error: '不支持的传输组合' };
       } finally {
+        finished = true;
         activeTransfers.delete(req.id);
+        if (!e.sender.isDestroyed()) {
+          e.sender.send('link:transfer-progress', {
+            id: req.id,
+            done: true,
+            currentFile: '',
+            doneBytes,
+            totalBytes,
+            speedBytesPerSec: 0,
+            doneCount,
+            totalCount: req.sources.length,
+          });
+        }
       }
     },
   );
-  ipcMain.handle('link:cancelTransfer', (_e, id: string) => {
+  ipcMain.handle('link:cancelTransfer', (e, id: string) => {
     activeTransfers.get(id)?.abort();
     activeTransfers.delete(id);
+    if (!e.sender.isDestroyed()) {
+      e.sender.send('link:transfer-progress', {
+        id,
+        done: true,
+        currentFile: '',
+        doneBytes: 0,
+        totalBytes: 0,
+        speedBytesPerSec: 0,
+        doneCount: 0,
+        totalCount: 0,
+      });
+    }
     return true;
   });
 

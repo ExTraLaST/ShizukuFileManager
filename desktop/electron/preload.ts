@@ -134,6 +134,7 @@ export const desktopApi = {
   onTransferProgress: (
     cb: (p: {
       id: string;
+      done?: boolean;
       currentFile: string;
       doneBytes: number;
       totalBytes: number;

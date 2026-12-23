@@ -197,6 +197,7 @@ export const App: React.FC = () => {
   const activePaneIdRef = useRef<string>(activePaneId);
   const panesRef = useRef<PaneModel[]>(panes);
   const sessionReadyRef = useRef(false);
+  const finishedTransferIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     layoutModeRef.current = layoutMode;
   }, [layoutMode]);
@@ -206,6 +207,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     panesRef.current = panes;
   }, [panes]);
+
+  const markTransferFinished = (id: string) => {
+    finishedTransferIdsRef.current.add(id);
+    setTimeout(() => finishedTransferIdsRef.current.delete(id), 15_000);
+    setTransfer((cur) => (cur && cur.id === id ? null : cur));
+  };
 
   // 弹窗与浮条状态
   const [showLinkSettings, setShowLinkSettings] = useState(false);
@@ -311,7 +318,18 @@ export const App: React.FC = () => {
     refreshServerStatus();
 
     const offTheme = window.api.onThemeUpdated(setDark);
-    const offTransfer = window.api.onTransferProgress(setTransfer);
+    const offTransfer = window.api.onTransferProgress((evt) => {
+      if (!evt || evt.done) {
+        if (evt?.id) {
+          finishedTransferIdsRef.current.add(evt.id);
+          setTimeout(() => finishedTransferIdsRef.current.delete(evt.id), 15_000);
+        }
+        setTransfer((cur) => (!evt || !cur || cur.id === evt.id ? null : cur));
+        return;
+      }
+      if (finishedTransferIdsRef.current.has(evt.id)) return;
+      setTransfer(evt);
+    });
     const offMessage = window.api.onMessage(() => refreshUnread());
     const offTabRemoved = window.api.onTabRemovedByTransfer(({ sourcePaneId, tabId }) => {
       removeTabFromSourcePane(sourcePaneId, tabId);
@@ -570,33 +588,36 @@ export const App: React.FC = () => {
 
       const srcDev = getDevice(clip.deviceId);
       const dstDev = getDevice(dstDeviceId);
-      const id = `tr-${Date.now()}`;
-      const res = await window.api.linkTransfer({
-        id,
-        mode: clip.mode,
-        srcKind: clip.srcKind,
-        srcConn: srcDev
-          ? { host: srcDev.host, port: srcDev.port, password: srcDev.password }
-          : undefined,
-        sources: clip.items.map((i) => ({
-          path: i.path,
-          name: i.name,
-          isDirectory: i.isDirectory,
-          size: i.size,
-        })),
-        dstKind,
-        dstConn: dstDev
-          ? { host: dstDev.host, port: dstDev.port, password: dstDev.password }
-          : undefined,
-        destDir,
-      });
-      setTransfer(null);
-      if (res.ok) {
-        if (clip.mode === 'cut') setClipboardState(null);
-        setRefreshToken((n) => n + 1);
-        notify('跨设备传输完成');
-      } else {
-        notify(res.error || '传输失败');
+      const id = `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        const res = await window.api.linkTransfer({
+          id,
+          mode: clip.mode,
+          srcKind: clip.srcKind,
+          srcConn: srcDev
+            ? { host: srcDev.host, port: srcDev.port, password: srcDev.password }
+            : undefined,
+          sources: clip.items.map((i) => ({
+            path: i.path,
+            name: i.name,
+            isDirectory: i.isDirectory,
+            size: i.size,
+          })),
+          dstKind,
+          dstConn: dstDev
+            ? { host: dstDev.host, port: dstDev.port, password: dstDev.password }
+            : undefined,
+          destDir,
+        });
+        if (res.ok) {
+          if (clip.mode === 'cut') setClipboardState(null);
+          setRefreshToken((n) => n + 1);
+          notify('跨设备传输完成');
+        } else {
+          notify(res.error || '传输失败');
+        }
+      } finally {
+        markTransferFinished(id);
       }
     } catch (e) {
       setTransfer(null);
@@ -655,35 +676,39 @@ export const App: React.FC = () => {
         notify('未找到目标互联设备');
         return;
       }
-      const res = await window.api.linkTransfer({
-        id: `drop-${Date.now()}`,
-        mode,
-        srcKind: payload.srcKind,
-        srcConn: srcDev
-          ? { host: srcDev.host, port: srcDev.port, password: srcDev.password }
-          : undefined,
-        sources: payload.items.map((i) => ({
-          path: i.path,
-          name: i.name,
-          isDirectory: i.isDirectory,
-          size: i.size,
-        })),
-        dstKind,
-        dstConn: dstDev
-          ? { host: dstDev.host, port: dstDev.port, password: dstDev.password }
-          : undefined,
-        destDir,
-      });
-      setTransfer(null);
-      if (res.ok) {
-        setRefreshToken((n) => n + 1);
-        notify(
-          dstKind === 'remote' && dstDev
-            ? `已传输 ${payload.items.length} 项到 ${dstDev.name}`
-            : `已完成传输 ${payload.items.length} 项`,
-        );
-      } else {
-        notify(res.error || '拖放传输失败');
+      const id = `drop-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        const res = await window.api.linkTransfer({
+          id,
+          mode,
+          srcKind: payload.srcKind,
+          srcConn: srcDev
+            ? { host: srcDev.host, port: srcDev.port, password: srcDev.password }
+            : undefined,
+          sources: payload.items.map((i) => ({
+            path: i.path,
+            name: i.name,
+            isDirectory: i.isDirectory,
+            size: i.size,
+          })),
+          dstKind,
+          dstConn: dstDev
+            ? { host: dstDev.host, port: dstDev.port, password: dstDev.password }
+            : undefined,
+          destDir,
+        });
+        if (res.ok) {
+          setRefreshToken((n) => n + 1);
+          notify(
+            dstKind === 'remote' && dstDev
+              ? `已传输 ${payload.items.length} 项到 ${dstDev.name}`
+              : `已完成传输 ${payload.items.length} 项`,
+          );
+        } else {
+          notify(res.error || '拖放传输失败');
+        }
+      } finally {
+        markTransferFinished(id);
       }
     } catch (e) {
       setTransfer(null);
@@ -936,7 +961,15 @@ export const App: React.FC = () => {
             <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               正在传输：{transfer.currentFile}
             </strong>
-            <button onClick={() => window.api.linkCancelTransfer(transfer.id)}>取消</button>
+            <button
+              onClick={() => {
+                const tid = transfer.id;
+                markTransferFinished(tid);
+                window.api.linkCancelTransfer(tid).catch(() => {});
+              }}
+            >
+              取消
+            </button>
           </div>
           <div className="capacity-bar" style={{ marginBottom: 6 }}>
             <div

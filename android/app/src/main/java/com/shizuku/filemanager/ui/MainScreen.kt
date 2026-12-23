@@ -2,6 +2,8 @@ package com.shizuku.filemanager.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -9,6 +11,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -34,17 +38,23 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -61,6 +71,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
+import kotlin.math.abs
 
 /**
  * 安卓版主界面 — 全面 Material Design 3（Material You）与高性能列表滑动优化版
@@ -891,6 +902,36 @@ private fun PaneView(
     var showSortMenu by remember { mutableStateOf(false) }
     val latestIsActive by rememberUpdatedState(isActive)
 
+    // MT 管理器式左滑多选：左滑第 1 个文件设起点，左滑第 2 个文件自动全选（或批量取消）两者之间所有文件
+    var swipeAnchor by remember(tab.id, tab.path) { mutableStateOf<Pair<String, Boolean>?>(null) }
+    LaunchedEffect(inSelectionMode) {
+        if (!inSelectionMode) swipeAnchor = null
+    }
+
+    val handleLeftSwipe: (FileItem) -> Unit = { item ->
+        vm.setActivePane(paneIdx)
+        val curIdx = filtered.indexOfFirst { it.path == item.path }
+        if (curIdx >= 0) {
+            val anchor = swipeAnchor
+            val anchorIdx = if (anchor != null) filtered.indexOfFirst { it.path == anchor.first } else -1
+            if (anchor == null || anchorIdx < 0) {
+                val targetSelect = !tab.selectedPaths.contains(item.path)
+                vm.setPathsSelected(paneIdx, listOf(item.path), targetSelect)
+                swipeAnchor = item.path to targetSelect
+            } else if (anchorIdx == curIdx) {
+                val nextSelect = !tab.selectedPaths.contains(item.path)
+                vm.setPathsSelected(paneIdx, listOf(item.path), nextSelect)
+                swipeAnchor = null
+            } else {
+                val start = minOf(anchorIdx, curIdx)
+                val end = maxOf(anchorIdx, curIdx)
+                val rangePaths = (start..end).map { filtered[it].path }
+                vm.setPathsSelected(paneIdx, rangePaths, anchor.second)
+                swipeAnchor = null
+            }
+        }
+    }
+
     // 在 Initial 阶段非消费式监听任意点击/按压/滑动/滚轮，确保触碰或滑动任一窗口即立刻聚焦
     Column(
         modifier = modifier
@@ -1252,10 +1293,12 @@ private fun PaneView(
                             contentType = { if (it.isDirectory) 0 else 1 }
                         ) { item ->
                             val isSel = tab.selectedPaths.contains(item.path)
+                            val isAnchor = swipeAnchor?.first == item.path
                             FileListRow(
                                 item = item,
                                 root = tab.root,
                                 isSelected = isSel,
+                                isSwipeAnchor = isAnchor,
                                 isScrollingProvider = isScrollingProvider,
                                 onClick = {
                                     vm.setActivePane(paneIdx)
@@ -1269,7 +1312,8 @@ private fun PaneView(
                                 onToggleSelect = {
                                     vm.setActivePane(paneIdx)
                                     vm.toggleSelect(paneIdx, item.path)
-                                }
+                                },
+                                onLeftSwipe = { handleLeftSwipe(item) }
                             )
                         }
                     }
@@ -1296,10 +1340,12 @@ private fun PaneView(
                             contentType = { if (it.isDirectory) 0 else 1 }
                         ) { item ->
                             val isSel = tab.selectedPaths.contains(item.path)
+                            val isAnchor = swipeAnchor?.first == item.path
                             FileGridCard(
                                 item = item,
                                 root = tab.root,
                                 isSelected = isSel,
+                                isSwipeAnchor = isAnchor,
                                 isScrollingProvider = isScrollingProvider,
                                 onClick = {
                                     vm.setActivePane(paneIdx)
@@ -1309,7 +1355,8 @@ private fun PaneView(
                                 onLongClick = {
                                     vm.setActivePane(paneIdx)
                                     onLongPress(item)
-                                }
+                                },
+                                onLeftSwipe = { handleLeftSwipe(item) }
                             )
                         }
                     }
@@ -1319,17 +1366,99 @@ private fun PaneView(
     }
 }
 
-/** 高性能 MD3 / PixelOS 列表行组件（弹性按压、动态色波纹、触觉反馈，副标题预缓存） */
+/**
+ * 仅响应纯左滑的手势修饰符（MT 管理器式区间选择）：
+ * - 纵向滑动立即让出，对 LazyColumn/LazyVerticalGrid 滑动帧率零影响
+ * - 向右滑动立即让出，不干扰侧滑抽屉手势
+ * - 仅在 draw 阶段应用 graphicsLayer 位移，松手弹性回弹并触发触感反馈
+ */
+private fun Modifier.leftSwipeToSelect(
+    key: Any,
+    onLeftSwipe: () -> Unit
+): Modifier = composed {
+    val currentOnLeftSwipe by rememberUpdatedState(onLeftSwipe)
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    val maxDragPx = remember(density) { with(density) { 52.dp.toPx() } }
+    val triggerPx = remember(density) { with(density) { 32.dp.toPx() } }
+    var dragOffsetPx by remember(key) { mutableFloatStateOf(0f) }
+
+    this
+        .graphicsLayer { translationX = dragOffsetPx }
+        .pointerInput(key, maxDragPx, triggerPx) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var totalDx = 0f
+                var totalDy = 0f
+                var trackingLeft = false
+                var crossedThreshold = false
+                val touchSlop = viewConfiguration.touchSlop
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            if (trackingLeft && crossedThreshold) {
+                                currentOnLeftSwipe()
+                            }
+                            break
+                        }
+                        val delta = change.positionChange()
+                        totalDx += delta.x
+                        totalDy += delta.y
+                        if (!trackingLeft) {
+                            if (abs(totalDy) > touchSlop) break
+                            if (totalDx > touchSlop) break
+                            if (totalDx < -touchSlop && abs(totalDx) > abs(totalDy) * 1.2f) {
+                                trackingLeft = true
+                                change.consume()
+                                val next = totalDx.coerceIn(-maxDragPx, 0f)
+                                dragOffsetPx = next
+                                if (!crossedThreshold && next <= -triggerPx) {
+                                    crossedThreshold = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                }
+                            }
+                        } else {
+                            change.consume()
+                            val next = (dragOffsetPx + delta.x).coerceIn(-maxDragPx, 0f)
+                            dragOffsetPx = next
+                            if (!crossedThreshold && next <= -triggerPx) {
+                                crossedThreshold = true
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
+                        }
+                    }
+                } finally {
+                    val start = dragOffsetPx
+                    if (start != 0f) {
+                        scope.launch {
+                            animate(
+                                initialValue = start,
+                                targetValue = 0f,
+                                animationSpec = spring()
+                            ) { v, _ -> dragOffsetPx = v }
+                        }
+                    }
+                }
+            }
+        }
+}
+
+/** 高性能 MD3 / PixelOS 列表行组件（弹性按压、动态色波纹、触觉反馈、副标题预缓存，支持左滑范围多选） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileListRow(
     item: FileItem,
     root: PaneRoot,
     isSelected: Boolean,
+    isSwipeAnchor: Boolean,
     isScrollingProvider: () -> Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
-    onToggleSelect: () -> Unit
+    onToggleSelect: () -> Unit,
+    onLeftSwipe: () -> Unit
 ) {
     val subtitle = remember(item.name, item.isDirectory, item.size, item.modified) {
         if (item.isDirectory) {
@@ -1355,9 +1484,15 @@ private fun FileListRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .leftSwipeToSelect(key = item.path, onLeftSwipe = onLeftSwipe)
             .pixelPressScale(rowInteraction, pressedScale = 0.975f)
             .clip(rowShape)
             .background(containerColor)
+            .then(
+                if (isSwipeAnchor) {
+                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, rowShape)
+                } else Modifier
+            )
             .combinedClickable(
                 interactionSource = rowInteraction,
                 indication = ripple(bounded = true, color = MaterialTheme.colorScheme.primary),
@@ -1429,19 +1564,35 @@ private fun FileListRow(
                 overflow = TextOverflow.Ellipsis
             )
         }
+        if (isSwipeAnchor) {
+            Spacer(Modifier.width(8.dp))
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer
+            ) {
+                Text(
+                    text = "起点",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
     }
 }
 
-/** 高性能 MD3 / PixelOS 网格卡片组件（弹性微缩、表层动态色波纹与触觉反馈） */
+/** 高性能 MD3 / PixelOS 网格卡片组件（弹性微缩、表层动态色波纹与触觉反馈，支持左滑范围多选） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun FileGridCard(
     item: FileItem,
     root: PaneRoot,
     isSelected: Boolean,
+    isSwipeAnchor: Boolean,
     isScrollingProvider: () -> Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit
+    onLongClick: () -> Unit,
+    onLeftSwipe: () -> Unit
 ) {
     val sizeLabel = remember(item.name, item.isDirectory, item.size) {
         when {
@@ -1467,7 +1618,13 @@ private fun FileGridCard(
         tonalElevation = if (isSelected) 2.dp else 0.dp,
         modifier = Modifier
             .fillMaxWidth()
+            .leftSwipeToSelect(key = item.path, onLeftSwipe = onLeftSwipe)
             .pixelPressScale(cardInteraction, pressedScale = 0.95f)
+            .then(
+                if (isSwipeAnchor) {
+                    Modifier.border(1.5.dp, MaterialTheme.colorScheme.primary, cardShape)
+                } else Modifier
+            )
     ) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -1522,10 +1679,10 @@ private fun FileGridCard(
             )
             Spacer(Modifier.height(2.dp))
             Text(
-                text = sizeLabel,
+                text = if (isSwipeAnchor) "起点 · $sizeLabel" else sizeLabel,
                 maxLines = 1,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = if (isSwipeAnchor) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }

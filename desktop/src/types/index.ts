@@ -134,6 +134,7 @@ export interface ClipboardState {
 
 export interface TransferProgressEvent {
   id: string;
+  done?: boolean;
   currentFile: string;
   doneBytes: number;
   totalBytes: number;

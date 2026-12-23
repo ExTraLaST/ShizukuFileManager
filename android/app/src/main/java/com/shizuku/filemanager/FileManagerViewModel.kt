@@ -546,6 +546,14 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun setPathsSelected(paneIdx: Int, paths: Collection<String>, selected: Boolean) {
+        if (paths.isEmpty()) return
+        updateActiveTab(paneIdx) { t ->
+            val next = if (selected) t.selectedPaths + paths else t.selectedPaths - paths.toSet()
+            t.copy(selectedPaths = next)
+        }
+    }
+
     fun selectAll(paneIdx: Int) {
         updateActiveTab(paneIdx) { t -> t.copy(selectedPaths = t.items.map { it.path }.toSet()) }
     }
@@ -756,19 +764,22 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
             val totalBytes = items.sumOf { it.size }
             var doneBytes = 0L
             val startTime = System.currentTimeMillis()
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
             val updateProgress: (String, Int, Long) -> Unit = { name, doneCnt, delta ->
-                doneBytes += delta
-                val elapsed = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.1)
-                _transfer.value = TransferProgress(
-                    active = true,
-                    title = if (isMove) "正在移动" else "正在复制",
-                    currentFile = name,
-                    doneBytes = doneBytes,
-                    totalBytes = totalBytes,
-                    speedBytesPerSec = (doneBytes / elapsed).toLong(),
-                    doneCount = doneCnt,
-                    totalCount = items.size
-                )
+                if (!finished.get() && isActive) {
+                    doneBytes += delta
+                    val elapsed = ((System.currentTimeMillis() - startTime) / 1000.0).coerceAtLeast(0.1)
+                    _transfer.value = TransferProgress(
+                        active = true,
+                        title = if (isMove) "正在移动" else "正在复制",
+                        currentFile = name,
+                        doneBytes = doneBytes,
+                        totalBytes = totalBytes,
+                        speedBytesPerSec = (doneBytes / elapsed).toLong(),
+                        doneCount = doneCnt,
+                        totalCount = items.size
+                    )
+                }
             }
             try {
                 val srcFs = fsFor(srcRoot)
@@ -785,16 +796,23 @@ class FileManagerViewModel(application: Application) : AndroidViewModel(applicat
                         if (isMove) srcFs.delete(item.path)
                     }
                 }
+                finished.set(true)
+                _transfer.value = TransferProgress()
                 if (clearClipboardOnDone) _clipboard.value = null
                 if (clearSelectionPaneIdx != null) clearSelection(clearSelectionPaneIdx)
                 showToast(if (isMove) "移动完成" else "复制完成")
                 reloadPane(0)
                 reloadPane(1)
             } catch (e: kotlinx.coroutines.CancellationException) {
+                finished.set(true)
+                _transfer.value = TransferProgress()
                 throw e
             } catch (e: Exception) {
+                finished.set(true)
+                _transfer.value = TransferProgress()
                 showToast("传输失败：${e.message}")
             } finally {
+                finished.set(true)
                 _transfer.value = TransferProgress()
             }
         }
